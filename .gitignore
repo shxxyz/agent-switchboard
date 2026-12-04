@@ -1,0 +1,6 @@
+/data/
+/switchboard
+.env
+*.key.json
+*.tmp
+.DS_Store
