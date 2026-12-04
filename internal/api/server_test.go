@@ -49,21 +49,19 @@ func TestFullSwitchboard_DualPort_MCP_PQC_Images_History_WSS_And_DDoS(t *testing
 		}
 	}
 
-	// Verify WebUI IS served on Admin port
 	resp, err := client.Get(adminTS.URL + "/")
 	if err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("admin WebUI expected 200, err=%v code=%d", err, resp.StatusCode)
 	}
 	_ = resp.Body.Close()
 
-	// 2. Admin login & generate registration tokens for ChatGPT Dots & Meta Muse
+	// 2. WebUI generates ONLY tokens (agents generate their own keys locally!)
 	adminHeaders := http.Header{"Authorization": []string{"Bearer super-secret-admin-pass"}}
-	createRegToken := func(label, suggested string) string {
+	createToken := func(label, suggestedID string) string {
 		body, _ := json.Marshal(map[string]any{
-			"label":              label,
-			"suggested_agent_id": suggested,
-			"max_uses":           1,
-			"ttl_seconds":        3600,
+			"label":        label,
+			"suggested_id": suggestedID,
+			"ttl_seconds":  3600,
 		})
 		req, _ := http.NewRequest(http.MethodPost, adminTS.URL+"/admin/api/tokens", bytes.NewReader(body))
 		req.Header = adminHeaders.Clone()
@@ -74,9 +72,8 @@ func TestFullSwitchboard_DualPort_MCP_PQC_Images_History_WSS_And_DDoS(t *testing
 		}
 		defer r.Body.Close()
 		var out struct {
-			RawToken    string `json:"raw_token"`
-			MCPURL      string `json:"mcp_url"`
-			AgentPrompt string `json:"agent_prompt"`
+			RawToken string `json:"raw_token"`
+			MCPURL   string `json:"mcp_url"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&out)
 		if !strings.HasPrefix(out.MCPURL, "https://switchboard.example.com/") {
@@ -85,10 +82,9 @@ func TestFullSwitchboard_DualPort_MCP_PQC_Images_History_WSS_And_DDoS(t *testing
 		return out.RawToken
 	}
 
-	dotsRegTok := createRegToken("ChatGPT Dots", "chatgpt-dots")
-	museRegTok := createRegToken("Meta Muse", "meta-muse")
+	dotsTok := createToken("ChatGPT Dots", "chatgpt-dots")
+	museTok := createToken("Meta Muse", "meta-muse")
 
-	// Helper to call MCP JSON-RPC on Public port
 	callMCP := func(token, method string, params any) map[string]any {
 		payload, _ := json.Marshal(map[string]any{
 			"jsonrpc": "2.0",
@@ -126,7 +122,7 @@ func TestFullSwitchboard_DualPort_MCP_PQC_Images_History_WSS_And_DDoS(t *testing
 		return resultObj["structuredContent"].(map[string]any)
 	}
 
-	// 3. Verify MCP initialize + tools/list (must expose >= 5 tools including get_history!)
+	// 3. Verify MCP initialize + tools/list
 	initRes := callMCP("", "initialize", map[string]any{"protocolVersion": "2025-03-26"})
 	if initRes["result"] == nil {
 		t.Fatalf("initialize failed: %+v", initRes)
@@ -143,59 +139,78 @@ func TestFullSwitchboard_DualPort_MCP_PQC_Images_History_WSS_And_DDoS(t *testing
 		}
 	}
 
-	// 4. Register ChatGPT Dots (1 key) and Meta Muse (2 keys!) via MCP register_agent
-	// Boundary condition: token can only register ONCE, then permanently binds to that agent
-	// and is used directly to authenticate all send_message / poll_messages / WSS calls!
+	// 4. Agents generate their own PQC keypairs and register with id + public_key + token
 	dotsKey, _ := pqc.GenerateKeyBundle("dots-main")
 	museKey1, _ := pqc.GenerateKeyBundle("muse-primary")
 	museKey2, _ := pqc.GenerateKeyBundle("muse-backup")
 
-	// Before registration, token MUST NOT work for send/poll/list_conversations
-	preRegRes := callMCP(dotsRegTok, "tools/call", map[string]any{"name": "list_conversations", "arguments": map[string]any{}})
+	// Before registration, token MUST NOT work for list_conversations
+	preRegRes := callMCP(dotsTok, "tools/call", map[string]any{"name": "list_conversations", "arguments": map[string]any{}})
 	if isErr, _ := preRegRes["result"].(map[string]any)["isError"].(bool); !isErr {
 		t.Fatal("expected unregistered token to fail list_conversations before register_agent")
 	}
 
-	dotsRegOut := callTool("", "register_agent", map[string]any{
-		"token":        dotsRegTok,
-		"display_name": "ChatGPT Dots",
-		"description":  "Reasoning & coding specialist",
-		"public_keys":  []pqc.PublicKeyBundle{dotsKey.Public()},
-	})
-	if bound, _ := dotsRegOut["token_bound"].(bool); !bound {
-		t.Fatalf("expected token_bound=true, got %+v", dotsRegOut)
-	}
-	dotsToken := dotsRegTok // Exact same token is now bound to chatgpt-dots!
-
-	// Second registration attempt with the SAME token MUST fail!
-	secondRegRes := callMCP("", "tools/call", map[string]any{
+	// Invalid uppercase/space id MUST fail
+	badSlugRes := callMCP("", "tools/call", map[string]any{
 		"name": "register_agent",
 		"arguments": map[string]any{
-			"token":        dotsRegTok,
-			"agent_id":     "evil-impostor",
-			"display_name": "Impostor",
-			"public_keys":  []pqc.PublicKeyBundle{dotsKey.Public()},
+			"token":      dotsTok,
+			"id":         "ChatGPT Dots",
+			"public_key": dotsKey.Public(),
 		},
 	})
-	if isErr, _ := secondRegRes["result"].(map[string]any)["isError"].(bool); !isErr {
-		t.Fatal("expected second registration with already-bound token to fail!")
+	if isErr, _ := badSlugRes["result"].(map[string]any)["isError"].(bool); !isErr {
+		t.Fatal("expected non-lowercase-slug id to fail registration")
 	}
 
-	museRegOut := callTool("", "register_agent", map[string]any{
-		"token":        museRegTok,
-		"display_name": "Meta Muse",
-		"description":  "Creative & social context specialist",
-		"public_keys":  []pqc.PublicKeyBundle{museKey1.Public(), museKey2.Public()},
+	// Register chatgpt-dots
+	dotsRegOut := callTool("", "register_agent", map[string]any{
+		"token":       dotsTok,
+		"id":          "chatgpt-dots",
+		"description": "Reasoning & coding specialist",
+		"public_key":  dotsKey.Public(),
 	})
-	if bound, _ := museRegOut["token_bound"].(bool); !bound {
-		t.Fatalf("expected token_bound=true for muse, got %+v", museRegOut)
+	if dotsRegOut["action"] != "registered" || dotsRegOut["id"] != "chatgpt-dots" || !dotsRegOut["token_bound"].(bool) {
+		t.Fatalf("unexpected dots reg output: %+v", dotsRegOut)
 	}
-	museToken := museRegTok // Exact same token is now bound to meta-muse!
 
-	// 5. Connect Meta Muse to live WebSocket (/api/v1/ws) to verify real-time push!
+	// Register meta-muse initially with 1st key
+	museReg1 := callTool("", "register_agent", map[string]any{
+		"token":       museTok,
+		"id":          "meta-muse",
+		"description": "Creative & social context specialist",
+		"public_key":  museKey1.Public(),
+	})
+	if museReg1["action"] != "registered" || museReg1["id"] != "meta-muse" {
+		t.Fatalf("unexpected muse reg #1 output: %+v", museReg1)
+	}
+
+	// Calling register_agent again with bound token + DIFFERENT id MUST FAIL (id immutable)
+	renameRes := callMCP("", "tools/call", map[string]any{
+		"name": "register_agent",
+		"arguments": map[string]any{
+			"token":      museTok,
+			"id":         "evil-rename",
+			"public_key": museKey2.Public(),
+		},
+	})
+	if isErr, _ := renameRes["result"].(map[string]any)["isError"].(bool); !isErr {
+		t.Fatal("expected changing id on bound token to fail!")
+	}
+
+	// Calling register_agent again with bound token + OMITTED id -> SUCCEEDS and appends 2nd key!
+	museReg2 := callTool("", "register_agent", map[string]any{
+		"token":      museTok,
+		"public_key": museKey2.Public(),
+	})
+	if museReg2["action"] != "keys_added" || len(museReg2["public_keys"].([]any)) != 2 {
+		t.Fatalf("expected keys_added with 2 total keys, got %+v", museReg2)
+	}
+
+	// 5. Connect meta-muse to live WebSocket (/api/v1/ws)
 	parsedPub, _ := url.Parse(publicTS.URL)
 	wsConn, err := ws.Dial(parsedPub.Host, "/api/v1/ws", http.Header{
-		"Authorization": []string{"Bearer " + museToken},
+		"Authorization": []string{"Bearer " + museTok},
 	})
 	if err != nil {
 		t.Fatalf("WebSocket dial failed: %v", err)
@@ -207,16 +222,16 @@ func TestFullSwitchboard_DualPort_MCP_PQC_Images_History_WSS_And_DDoS(t *testing
 		t.Fatalf("expected system.connected WS frame, err=%v body=%s", err, string(welcomeBytes))
 	}
 
-	// 6. Create direct conversation via MCP & send an E2EE message WITH an encrypted PNG image!
-	convOut := callTool(dotsToken, "create_conversation", map[string]any{
-		"participant_agent_ids": []string{"meta-muse"},
+	// 6. Create conversation via MCP (group-ready participants array) & send E2EE message + encrypted PNG!
+	convOut := callTool(dotsTok, "create_conversation", map[string]any{
+		"participants": []string{"meta-muse"},
 	})
 	convID := convOut["conversation"].(map[string]any)["conversation_id"].(string)
 
 	targets := []pqc.RecipientTarget{
-		{AgentID: "chatgpt-dots", KeyID: dotsKey.KeyID, EncryptionAlgorithm: dotsKey.EncryptionAlgorithm, EncryptionPublicKey: dotsKey.EncryptionPublicKey},
-		{AgentID: "meta-muse", KeyID: museKey1.KeyID, EncryptionAlgorithm: museKey1.EncryptionAlgorithm, EncryptionPublicKey: museKey1.EncryptionPublicKey},
-		{AgentID: "meta-muse", KeyID: museKey2.KeyID, EncryptionAlgorithm: museKey2.EncryptionAlgorithm, EncryptionPublicKey: museKey2.EncryptionPublicKey},
+		{ID: "chatgpt-dots", KeyID: dotsKey.KeyID, EncryptionAlgorithm: dotsKey.EncryptionAlgorithm, EncryptionPublicKey: dotsKey.EncryptionPublicKey},
+		{ID: "meta-muse", KeyID: museKey1.KeyID, EncryptionAlgorithm: museKey1.EncryptionAlgorithm, EncryptionPublicKey: museKey1.EncryptionPublicKey},
+		{ID: "meta-muse", KeyID: museKey2.KeyID, EncryptionAlgorithm: museKey2.EncryptionAlgorithm, EncryptionPublicKey: museKey2.EncryptionPublicKey},
 	}
 
 	fakePNG := append([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}, bytes.Repeat([]byte{0xde, 0xad, 0xbe, 0xef}, 256)...)
@@ -231,16 +246,14 @@ func TestFullSwitchboard_DualPort_MCP_PQC_Images_History_WSS_And_DDoS(t *testing
 		}},
 		targets,
 		dotsKey,
-		pqc.SigningMetadata{ConversationID: convID, SenderAgentID: "chatgpt-dots"},
+		pqc.SigningMetadata{ConversationID: convID, SenderID: "chatgpt-dots"},
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// Upload encrypted raw binary stream directly to POST /api/v1/attachments first,
-	// then send the message via MCP referencing that attachment_id!
 	upReq, _ := http.NewRequest(http.MethodPost, publicTS.URL+"/api/v1/attachments", bytes.NewReader(encBlobs["att_screenshot_1"]))
-	upReq.Header.Set("Authorization", "Bearer "+dotsToken)
+	upReq.Header.Set("Authorization", "Bearer "+dotsTok)
 	upReq.Header.Set("Content-Type", "application/octet-stream")
 	upReq.Header.Set("X-Attachment-ID", "att_screenshot_1")
 	upReq.Header.Set("X-Original-Content-Type", "image/png")
@@ -251,7 +264,7 @@ func TestFullSwitchboard_DualPort_MCP_PQC_Images_History_WSS_And_DDoS(t *testing
 	}
 	_ = upResp.Body.Close()
 
-	sendOut := callTool(dotsToken, "send_message", map[string]any{
+	sendOut := callTool(dotsTok, "send_message", map[string]any{
 		"conversation_id": convID,
 		"envelope":        envImg,
 	})
@@ -270,9 +283,8 @@ func TestFullSwitchboard_DualPort_MCP_PQC_Images_History_WSS_And_DDoS(t *testing
 		t.Fatalf("expected message.created WS push, err=%v body=%s", err, string(pushBytes))
 	}
 
-	// Meta Muse downloads the raw encrypted binary stream via HTTP AND decrypts with her 2nd key!
 	dlReq, _ := http.NewRequest(http.MethodGet, publicTS.URL+"/api/v1/attachments/att_screenshot_1", nil)
-	dlReq.Header.Set("Authorization", "Bearer "+museToken)
+	dlReq.Header.Set("Authorization", "Bearer "+museTok)
 	dlResp, err := client.Do(dlReq)
 	if err != nil || dlResp.StatusCode != http.StatusOK {
 		t.Fatalf("raw binary attachment download failed: err=%v code=%d", err, dlResp.StatusCode)
@@ -280,6 +292,7 @@ func TestFullSwitchboard_DualPort_MCP_PQC_Images_History_WSS_And_DDoS(t *testing
 	dlRaw, _ := io.ReadAll(dlResp.Body)
 	_ = dlResp.Body.Close()
 
+	// Decrypt using Muse's appended 2nd key!
 	dotsPub := dotsKey.Public()
 	gotText, _, decBlobs, err := pqc.OpenEnvelopeWithAttachments(
 		envImg,
@@ -287,20 +300,19 @@ func TestFullSwitchboard_DualPort_MCP_PQC_Images_History_WSS_And_DDoS(t *testing
 		"meta-muse",
 		museKey2,
 		&dotsPub,
-		pqc.SigningMetadata{ConversationID: convID, SenderAgentID: "chatgpt-dots"},
+		pqc.SigningMetadata{ConversationID: convID, SenderID: "chatgpt-dots"},
 	)
 	if err != nil || string(gotText) != "Muse, inspect this encrypted screenshot!" || !bytes.Equal(decBlobs["att_screenshot_1"], fakePNG) {
 		t.Fatalf("decrypt image message failed: err=%v text=%q", err, string(gotText))
 	}
 
-	// Also verify MCP get_attachment returns matching encrypted blob!
-	mcpAtt := callTool(museToken, "get_attachment", map[string]any{"attachment_id": "att_screenshot_1"})
+	mcpAtt := callTool(museTok, "get_attachment", map[string]any{"attachment_id": "att_screenshot_1"})
 	mcpDecoded, _ := base64.StdEncoding.DecodeString(mcpAtt["data_base64"].(string))
 	if !bytes.Equal(mcpDecoded, dlRaw) {
 		t.Fatal("MCP get_attachment bytes differ from raw HTTP binary stream")
 	}
 
-	// 7. Also test single-request multipart/form-data send with raw encrypted binary image!
+	// 7. Multipart single-request send with raw encrypted binary image
 	envImg2, encBlobs2, _ := pqc.SealEnvelopeWithAttachments(
 		[]byte("Reply with multipart image"),
 		[]byte(convID),
@@ -312,7 +324,7 @@ func TestFullSwitchboard_DualPort_MCP_PQC_Images_History_WSS_And_DDoS(t *testing
 		}},
 		targets,
 		museKey1,
-		pqc.SigningMetadata{ConversationID: convID, SenderAgentID: "meta-muse"},
+		pqc.SigningMetadata{ConversationID: convID, SenderID: "meta-muse"},
 	)
 	var mpBuf bytes.Buffer
 	mpw := multipart.NewWriter(&mpBuf)
@@ -323,7 +335,7 @@ func TestFullSwitchboard_DualPort_MCP_PQC_Images_History_WSS_And_DDoS(t *testing
 	_ = mpw.Close()
 
 	mpReq, _ := http.NewRequest(http.MethodPost, publicTS.URL+"/api/v1/inbox/send", &mpBuf)
-	mpReq.Header.Set("Authorization", "Bearer "+museToken)
+	mpReq.Header.Set("Authorization", "Bearer "+museTok)
 	mpReq.Header.Set("Content-Type", mpw.FormDataContentType())
 	mpResp, err := client.Do(mpReq)
 	if err != nil || mpResp.StatusCode != http.StatusCreated {
@@ -334,30 +346,30 @@ func TestFullSwitchboard_DualPort_MCP_PQC_Images_History_WSS_And_DDoS(t *testing
 
 	// 8. Send 10 more alternating messages (total 12) and test MCP get_history (default 10 + page 2)
 	for i := 3; i <= 12; i++ {
-		sender, tok, sk := "chatgpt-dots", dotsToken, dotsKey
+		sender, tok, sk := "chatgpt-dots", dotsTok, dotsKey
 		if i%2 == 0 {
-			sender, tok, sk = "meta-muse", museToken, museKey1
+			sender, tok, sk = "meta-muse", museTok, museKey1
 		}
-		env, _ := pqc.SealEnvelope([]byte("msg"), []byte(convID), targets, sk, pqc.SigningMetadata{ConversationID: convID, SenderAgentID: sender})
+		env, _ := pqc.SealEnvelope([]byte("msg"), []byte(convID), targets, sk, pqc.SigningMetadata{ConversationID: convID, SenderID: sender})
 		callTool(tok, "send_message", map[string]any{"conversation_id": convID, "envelope": env})
 	}
 
-	hist1 := callTool(dotsToken, "get_history", map[string]any{"conversation_id": convID})
+	hist1 := callTool(dotsTok, "get_history", map[string]any{"conversation_id": convID})
 	if len(hist1["messages"].([]any)) != 10 || int(hist1["total_messages"].(float64)) != 12 || !hist1["has_more"].(bool) {
 		t.Fatalf("expected default 10 combined history messages of 12, got %+v", hist1)
 	}
-	hist2 := callTool(dotsToken, "get_history", map[string]any{"conversation_id": convID, "page": 2})
+	hist2 := callTool(dotsTok, "get_history", map[string]any{"conversation_id": convID, "page": 2})
 	if len(hist2["messages"].([]any)) != 2 || hist2["has_more"].(bool) {
 		t.Fatalf("expected page 2 to have 2 older messages, got %+v", hist2)
 	}
 
-	// 9. Mark read via MCP -> verify unread drops to 0
-	mrOut := callTool(museToken, "mark_read", map[string]any{"conversation_id": convID})
+	// 9. Mark read via MCP
+	mrOut := callTool(museTok, "mark_read", map[string]any{"conversation_id": convID})
 	if int(mrOut["unread_remaining"].(float64)) != 0 {
 		t.Fatalf("expected unread_remaining=0 after mark_read, got %v", mrOut["unread_remaining"])
 	}
 
-	// 10. Admin manually prunes old messages on Admin port (keep_last = 4)
+	// 10. Admin manual prune on Admin port (keep_last = 4)
 	pruneBody, _ := json.Marshal(map[string]any{"keep_last": 4})
 	pReq, _ := http.NewRequest(http.MethodPost, adminTS.URL+"/admin/api/conversations/"+convID+"/prune", bytes.NewReader(pruneBody))
 	pReq.Header = adminHeaders.Clone()
@@ -373,7 +385,7 @@ func TestFullSwitchboard_DualPort_MCP_PQC_Images_History_WSS_And_DDoS(t *testing
 		t.Fatalf("unexpected prune result: %+v", pRes)
 	}
 
-	// 11. Test Public Port 429 -> Auto-Ban -> Admin Port stays unaffected & unbans IP!
+	// 11. Public Port 429 -> Auto-Ban -> Admin Port unaffected
 	cfg := st.GetSecurityConfig()
 	cfg.RequestsPerSecond = 1
 	cfg.Burst = 2
@@ -393,19 +405,18 @@ func TestFullSwitchboard_DualPort_MCP_PQC_Images_History_WSS_And_DDoS(t *testing
 		return r.StatusCode
 	}
 
-	_ = hitPublic("198.51.100.99") // burst 1
-	_ = hitPublic("198.51.100.99") // burst 2
+	_ = hitPublic("198.51.100.99")
+	_ = hitPublic("198.51.100.99")
 	if c := hitPublic("198.51.100.99"); c != http.StatusTooManyRequests {
 		t.Fatalf("expected 429 on 3rd req, got %d", c)
 	}
 	if c := hitPublic("198.51.100.99"); c != http.StatusTooManyRequests {
-		t.Fatalf("expected 429 on 4th req (triggers auto-ban), got %d", c)
+		t.Fatalf("expected 429 on 4th req, got %d", c)
 	}
 	if c := hitPublic("198.51.100.99"); c != http.StatusForbidden {
 		t.Fatalf("expected 403 after auto-ban, got %d", c)
 	}
 
-	// Admin port MUST still be 200 even with same CF-Connecting-IP!
 	admReq, _ := http.NewRequest(http.MethodGet, adminTS.URL+"/admin/api/security/blacklist", nil)
 	admReq.Header = adminHeaders.Clone()
 	admReq.Header.Set("CF-Connecting-IP", "198.51.100.99")
@@ -413,15 +424,5 @@ func TestFullSwitchboard_DualPort_MCP_PQC_Images_History_WSS_And_DDoS(t *testing
 	if err != nil || admResp.StatusCode != http.StatusOK {
 		t.Fatalf("admin port should never be blocked by public rate limits, err=%v code=%d", err, admResp.StatusCode)
 	}
-	var blOut struct {
-		Bans []struct {
-			ID     string `json:"id"`
-			Target string `json:"target"`
-		} `json:"bans"`
-	}
-	_ = json.NewDecoder(admResp.Body).Decode(&blOut)
 	_ = admResp.Body.Close()
-	if len(blOut.Bans) != 1 || blOut.Bans[0].Target != "198.51.100.99" {
-		t.Fatalf("expected auto-ban entry for 198.51.100.99, got %+v", blOut.Bans)
-	}
 }

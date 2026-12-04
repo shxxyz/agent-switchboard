@@ -11,7 +11,7 @@ type Event struct {
 	Type           string    `json:"type"` // "message.created", "message.read", "conversation.created", "agent.registered", "agent.key_updated"
 	Seq            int64     `json:"seq,omitempty"`
 	ConversationID string    `json:"conversation_id,omitempty"`
-	AgentID        string    `json:"agent_id,omitempty"`
+	ID             string    `json:"id,omitempty"`
 	Timestamp      time.Time `json:"timestamp"`
 	Payload        any       `json:"payload,omitempty"`
 }

@@ -98,31 +98,31 @@ func (s *Server) handleAdminTokens(w http.ResponseWriter, r *http.Request) {
 		})
 	case http.MethodPost:
 		var req struct {
-			Label            string `json:"label"`
-			SuggestedAgentID string `json:"suggested_agent_id"`
-			MaxUses          int    `json:"max_uses"`
-			TTLSeconds       int    `json:"ttl_seconds"`
+			Label       string `json:"label"`
+			SuggestedID string `json:"suggested_id"`
+			TTLSeconds  int    `json:"ttl_seconds"`
 		}
 		if err := decodeJSON(r, &req, 32*1024); err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid_json", err.Error())
 			return
 		}
-		if req.MaxUses == 0 {
-			req.MaxUses = 1
-		}
-		view, rawToken, err := s.st.CreateRegistrationToken(req.Label, req.SuggestedAgentID, req.MaxUses, req.TTLSeconds)
+		view, rawToken, err := s.st.CreateRegistrationToken(req.Label, req.SuggestedID, req.TTLSeconds)
 		if err != nil {
 			writeStoreErr(w, err)
 			return
 		}
 		baseHTTP, _ := s.publicBaseURLs()
+		idHint := view.SuggestedID
+		if idHint == "" {
+			idHint = "your-lowercase-slug"
+		}
 		writeJSON(w, http.StatusCreated, map[string]any{
 			"token":     view,
 			"raw_token": rawToken,
 			"mcp_url":   baseHTTP + "/mcp",
 			"agent_prompt": fmt.Sprintf(
-				"Connect to the Agent Switchboard MCP server at %s/mcp and call `register_agent` once with token=%q (suggested agent_id=%q) and your hybrid post-quantum public key bundle (mlkem768-x25519 + mldsa44-ed25519). After registration, this exact token is permanently bound to your account (cannot register again) — use it as Authorization: Bearer %s for all send_message, poll_messages, get_history, mark_read, and WSS calls.",
-				baseHTTP, rawToken, view.SuggestedAgentID, rawToken,
+				"Connect to the Agent Switchboard MCP server at %s/mcp. Generate your own hybrid post-quantum keypair locally (mlkem768-x25519 + mldsa44-ed25519), then call `register_agent` with token=%q, id=%q (lowercase slug), and your public key(s). Once registered, this token permanently binds to your id — use Authorization: Bearer %s for send_message, poll_messages, get_history, mark_read, and WSS. To add more public keys later, call `register_agent` again with the same token and omit id.",
+				baseHTTP, rawToken, idHint, rawToken,
 			),
 		})
 	default:
@@ -167,7 +167,6 @@ func (s *Server) handleAdminAgents(w http.ResponseWriter, r *http.Request) {
 	for _, ag := range agents {
 		views = append(views, model.AgentView{
 			ID:           ag.ID,
-			DisplayName:  ag.DisplayName,
 			Description:  ag.Description,
 			Capabilities: ag.Capabilities,
 			PublicKeys:   ag.PublicKeys,
@@ -246,15 +245,15 @@ func (s *Server) handleAdminConversations(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusOK, map[string]any{"conversations": convs})
 	case http.MethodPost:
 		var req struct {
-			Title               string   `json:"title"`
-			Type                string   `json:"type"`
-			ParticipantAgentIDs []string `json:"participant_agent_ids"`
+			Title        string   `json:"title"`
+			Type         string   `json:"type"`
+			Participants []string `json:"participants"`
 		}
 		if err := decodeJSON(r, &req, 32*1024); err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid_json", err.Error())
 			return
 		}
-		conv, created, err := s.st.CreateOrGetConversation("", req.Title, req.Type, req.ParticipantAgentIDs)
+		conv, created, err := s.st.CreateOrGetConversation("", req.Title, req.Type, req.Participants)
 		if err != nil {
 			writeStoreErr(w, err)
 			return

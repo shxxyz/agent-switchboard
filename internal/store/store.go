@@ -33,12 +33,13 @@ var (
 	ErrNotFound          = errors.New("not found")
 	ErrAlreadyExists     = errors.New("already exists")
 	ErrInvalidToken      = errors.New("invalid or expired token")
-	ErrTokenAlreadyBound = errors.New("token already registered and bound to an agent")
+	ErrTokenAlreadyBound = errors.New("token already registered and bound to an account")
+	ErrIDImmutable       = errors.New("id cannot be changed after registration")
 	ErrForbidden         = errors.New("forbidden")
 	ErrInvalidArgument   = errors.New("invalid argument")
 	ErrSignatureInvalid  = errors.New("signature verification failed")
 
-	validAgentIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{1,62}$`)
+	validIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{1,62}$`)
 )
 
 type persistedState struct {
@@ -182,7 +183,7 @@ func (s *Store) rebuildIndexesLocked() {
 	s.msgByClient = make(map[string]*model.Message)
 	for _, m := range s.state.Messages {
 		if m.ClientMessageID != "" {
-			s.msgByClient[m.SenderAgentID+":"+m.ClientMessageID] = m
+			s.msgByClient[m.SenderID+":"+m.ClientMessageID] = m
 		}
 	}
 }
@@ -436,17 +437,15 @@ func (s *Store) ListAuditEvents(limit int) []model.AuditEvent {
 
 // --- Registration Tokens ---
 
-func (s *Store) CreateRegistrationToken(label, suggestedAgentID string, maxUses int, ttlSeconds int) (*model.RegistrationTokenView, string, error) {
+func (s *Store) CreateRegistrationToken(label, suggestedID string, ttlSeconds int) (*model.RegistrationTokenView, string, error) {
 	label = strings.TrimSpace(label)
 	if label == "" {
 		label = "Agent Auth Token"
 	}
-	suggestedAgentID = strings.TrimSpace(strings.ToLower(suggestedAgentID))
-	if suggestedAgentID != "" && !validAgentIDRe.MatchString(suggestedAgentID) {
-		return nil, "", fmt.Errorf("%w: invalid suggested_agent_id (use lowercase a-z, 0-9, ., _, -)", ErrInvalidArgument)
+	suggestedID = strings.TrimSpace(suggestedID)
+	if suggestedID != "" && !validIDRe.MatchString(suggestedID) {
+		return nil, "", fmt.Errorf("%w: suggested_id must be a lowercase slug matching ^[a-z0-9][a-z0-9._-]{1,62}$", ErrInvalidArgument)
 	}
-	// Strictly single-use for registration; once registered, the same token binds permanently to the agent.
-	_ = maxUses
 
 	rawToken := RandomToken("sb_tok_", 28)
 	tokHash := HashToken(rawToken)
@@ -458,20 +457,19 @@ func (s *Store) CreateRegistrationToken(label, suggestedAgentID string, maxUses 
 	}
 
 	tok := &model.RegistrationToken{
-		ID:               randomID("tok_"),
-		Label:            label,
-		SuggestedAgentID: suggestedAgentID,
-		TokenHash:        tokHash,
-		TokenPrefix:      rawToken[:15] + "...",
-		MaxUses:          1,
-		ExpiresAt:        exp,
-		CreatedAt:        now,
+		ID:          randomID("tok_"),
+		Label:       label,
+		SuggestedID: suggestedID,
+		TokenHash:   tokHash,
+		TokenPrefix: rawToken[:15] + "...",
+		ExpiresAt:   exp,
+		CreatedAt:   now,
 	}
 
 	s.mu.Lock()
 	s.state.RegistrationTokens[tok.ID] = tok
 	s.regByToken[tokHash] = tok.ID
-	s.appendAuditLocked("reg_token_created", "", "admin", fmt.Sprintf("Created single-use agent token %s (%s)", tok.ID, label))
+	s.appendAuditLocked("reg_token_created", "", "admin", fmt.Sprintf("Created auth token %s (%s)", tok.ID, label))
 	err := s.saveLocked()
 	s.mu.Unlock()
 	if err != nil {
@@ -504,8 +502,8 @@ func (s *Store) RevokeRegistrationToken(id string) error {
 	}
 	tok.Revoked = true
 	// If this token was bound to an agent, immediately revoke its active auth mapping as well.
-	if tok.BoundAgentID != "" {
-		if ag, exists := s.state.Agents[tok.BoundAgentID]; exists && ag.TokenHash == tok.TokenHash {
+	if tok.BoundID != "" {
+		if ag, exists := s.state.Agents[tok.BoundID]; exists && ag.TokenHash == tok.TokenHash {
 			delete(s.agentByToken, ag.TokenHash)
 			ag.TokenHash = ""
 			ag.TokenPrefix = "(revoked)"
@@ -522,8 +520,8 @@ func (s *Store) DeleteRegistrationToken(id string) error {
 	if !ok {
 		return ErrNotFound
 	}
-	if tok.BoundAgentID != "" {
-		if ag, exists := s.state.Agents[tok.BoundAgentID]; exists && ag.TokenHash == tok.TokenHash {
+	if tok.BoundID != "" {
+		if ag, exists := s.state.Agents[tok.BoundID]; exists && ag.TokenHash == tok.TokenHash {
 			delete(s.agentByToken, ag.TokenHash)
 			ag.TokenHash = ""
 			ag.TokenPrefix = "(revoked)"
@@ -555,42 +553,49 @@ func (s *Store) ValidateRegistrationToken(rawToken string) (*model.RegistrationT
 
 func regTokenToView(t *model.RegistrationToken, now time.Time) model.RegistrationTokenView {
 	return model.RegistrationTokenView{
-		ID:               t.ID,
-		Label:            t.Label,
-		SuggestedAgentID: t.SuggestedAgentID,
-		TokenPrefix:      t.TokenPrefix,
-		Status:           t.Status(now),
-		MaxUses:          1,
-		UsedCount:        t.UsedCount,
-		BoundAgentID:     t.BoundAgentID,
-		BoundAt:          t.BoundAt,
-		UsedByAgents:     append([]string(nil), t.UsedByAgents...),
-		ExpiresAt:        t.ExpiresAt,
-		Revoked:          t.Revoked,
-		CreatedAt:        t.CreatedAt,
+		ID:          t.ID,
+		Label:       t.Label,
+		SuggestedID: t.SuggestedID,
+		TokenPrefix: t.TokenPrefix,
+		Status:      t.Status(now),
+		BoundID:     t.BoundID,
+		BoundAt:     t.BoundAt,
+		ExpiresAt:   t.ExpiresAt,
+		Revoked:     t.Revoked,
+		CreatedAt:   t.CreatedAt,
 	}
 }
 
 // --- Agents & Multi-Public-Key Management ---
 
 // RegisterAgentInput contains the parameters supplied by an agent during registration.
+// First call: supply token + id (lowercase slug) + public_key(s) to create & bind the account.
+// Subsequent calls with the bound token: omit id and supply additional public_key(s) to append keys.
 type RegisterAgentInput struct {
-	RegistrationToken string
-	AgentID           string
-	DisplayName       string
-	Description       string
-	Capabilities      []string
-	PublicKeys        []pqc.PublicKeyBundle
+	Token        string
+	ID           string
+	Description  string
+	Capabilities []string
+	PublicKeys   []pqc.PublicKeyBundle
 }
 
-// RegisterAgent consumes a registration token, cryptographically validates every submitted
-// hybrid PQC public key, creates (or adds keys to) the agent, and issues an agent_token.
-func (s *Store) RegisterAgent(in RegisterAgentInput) (*model.Agent, string, error) {
-	if in.RegistrationToken == "" {
-		return nil, "", fmt.Errorf("%w: registration_token is required", ErrInvalidToken)
+// RegisterAgentResult reports whether a new agent was registered or additional public keys
+// were appended to an already-bound agent account.
+type RegisterAgentResult struct {
+	Agent      *model.Agent
+	AddedKeys  []model.PublicKeyRecord
+	IsNewAgent bool
+}
+
+// RegisterAgent validates every agent-generated hybrid PQC public key and either:
+//  1. Registers a new agent account (first use of token) and permanently binds the token & lowercase slug id; OR
+//  2. Appends new public key(s) to the already-bound agent account (subsequent calls; id is immutable and should be omitted).
+func (s *Store) RegisterAgent(in RegisterAgentInput) (*RegisterAgentResult, error) {
+	if in.Token == "" {
+		return nil, fmt.Errorf("%w: token is required", ErrInvalidToken)
 	}
 	if len(in.PublicKeys) == 0 {
-		return nil, "", fmt.Errorf("%w: at least one post-quantum public key bundle is required", ErrInvalidArgument)
+		return nil, fmt.Errorf("%w: at least one post-quantum public key bundle is required", ErrInvalidArgument)
 	}
 
 	now := time.Now().UTC()
@@ -600,7 +605,7 @@ func (s *Store) RegisterAgent(in RegisterAgentInput) (*model.Agent, string, erro
 		kb := in.PublicKeys[i]
 		keyID, err := pqc.ValidatePublicKeyBundle(&kb)
 		if err != nil {
-			return nil, "", fmt.Errorf("%w: public_keys[%d]: %v", ErrInvalidArgument, i, err)
+			return nil, fmt.Errorf("%w: public_keys[%d]: %v", ErrInvalidArgument, i, err)
 		}
 		if _, dup := seenKeyID[keyID]; dup {
 			continue
@@ -620,51 +625,83 @@ func (s *Store) RegisterAgent(in RegisterAgentInput) (*model.Agent, string, erro
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	tokHash := HashToken(in.RegistrationToken)
+	tokHash := HashToken(in.Token)
 	regID, ok := s.regByToken[tokHash]
 	if !ok {
-		return nil, "", ErrInvalidToken
+		return nil, ErrInvalidToken
 	}
 	regTok := s.state.RegistrationTokens[regID]
 	if regTok == nil || regTok.Revoked {
-		return nil, "", ErrInvalidToken
+		return nil, ErrInvalidToken
 	}
-	// Boundary condition: each token can ONLY register ONCE; once registered, it is bound to that account.
-	if regTok.BoundAgentID != "" || regTok.UsedCount >= 1 {
-		return nil, "", fmt.Errorf("%w: token is already bound to agent %q and cannot be used to register again",
-			ErrTokenAlreadyBound, regTok.BoundAgentID)
+
+	// Case A: Token is already bound to an account -> allow appending new public keys, but id is immutable!
+	if regTok.BoundID != "" {
+		ag, exists := s.state.Agents[regTok.BoundID]
+		if !exists || ag.Disabled {
+			return nil, fmt.Errorf("%w: bound account %q is unavailable", ErrForbidden, regTok.BoundID)
+		}
+		if reqID := strings.TrimSpace(in.ID); reqID != "" && reqID != ag.ID {
+			return nil, fmt.Errorf("%w: account id is locked to %q (omit id when adding additional public keys)",
+				ErrIDImmutable, ag.ID)
+		}
+
+		activeExisting := make(map[string]struct{}, len(ag.PublicKeys))
+		for _, k := range ag.PublicKeys {
+			if k.IsActive() {
+				activeExisting[k.KeyID] = struct{}{}
+			}
+		}
+		added := make([]model.PublicKeyRecord, 0, len(validatedKeys))
+		for _, k := range validatedKeys {
+			if _, dup := activeExisting[k.KeyID]; dup {
+				continue
+			}
+			ag.PublicKeys = append(ag.PublicKeys, k)
+			added = append(added, k)
+		}
+		ag.UpdatedAt = now
+		ag.LastSeenAt = &now
+		if len(added) > 0 {
+			s.appendAuditLocked("agent_keys_added", "", ag.ID,
+				fmt.Sprintf("Appended %d PQC public key(s) to %q via register", len(added), ag.ID))
+			if err := s.saveLocked(); err != nil {
+				return nil, err
+			}
+		}
+		return &RegisterAgentResult{
+			Agent:      cloneAgent(ag),
+			AddedKeys:  added,
+			IsNewAgent: false,
+		}, nil
 	}
+
+	// Case B: First-time registration -> validate expiry, strict lowercase slug id, create account, and bind token permanently.
 	if regTok.ExpiresAt != nil && now.After(*regTok.ExpiresAt) {
-		return nil, "", fmt.Errorf("%w: registration token expired", ErrInvalidToken)
+		return nil, fmt.Errorf("%w: registration token expired", ErrInvalidToken)
 	}
 
-	agentID := strings.TrimSpace(strings.ToLower(in.AgentID))
-	if agentID == "" {
-		agentID = regTok.SuggestedAgentID
+	id := strings.TrimSpace(in.ID)
+	if id == "" {
+		id = regTok.SuggestedID
 	}
-	if agentID == "" {
-		agentID = slugify(in.DisplayName)
+	if id == "" {
+		return nil, fmt.Errorf("%w: id is required for initial registration", ErrInvalidArgument)
 	}
-	if !validAgentIDRe.MatchString(agentID) {
-		return nil, "", fmt.Errorf("%w: invalid agent_id %q (use 2-63 lowercase letters, digits, '.', '_', '-')", ErrInvalidArgument, agentID)
+	if !validIDRe.MatchString(id) {
+		return nil, fmt.Errorf("%w: id %q must be a lowercase slug matching ^[a-z0-9][a-z0-9._-]{1,62}$ (e.g. chatgpt-dots, meta-muse)", ErrInvalidArgument, id)
 	}
-	if _, exists := s.state.Agents[agentID]; exists {
-		return nil, "", fmt.Errorf("%w: agent_id %q is already registered", ErrAlreadyExists, agentID)
+	if _, exists := s.state.Agents[id]; exists {
+		return nil, fmt.Errorf("%w: id %q is already registered", ErrAlreadyExists, id)
 	}
 
-	displayName := strings.TrimSpace(in.DisplayName)
-	if displayName == "" {
-		displayName = agentID
-	}
 	caps := in.Capabilities
 	if len(caps) == 0 {
 		caps = []string{"mcp", "poll", "wss"}
 	}
 
-	// Bind the EXACT SAME token permanently to this newly registered agent account.
 	ag := &model.Agent{
-		ID:            agentID,
-		DisplayName:   displayName,
+		ID:            id,
 		Description:   strings.TrimSpace(in.Description),
 		Capabilities:  caps,
 		PublicKeys:    validatedKeys,
@@ -676,20 +713,21 @@ func (s *Store) RegisterAgent(in RegisterAgentInput) (*model.Agent, string, erro
 		RegisteredVia: regTok.ID,
 	}
 
-	s.state.Agents[agentID] = ag
-	s.agentByToken[tokHash] = agentID
-	regTok.UsedCount = 1
-	regTok.BoundAgentID = agentID
+	s.state.Agents[id] = ag
+	s.agentByToken[tokHash] = id
+	regTok.BoundID = id
 	regTok.BoundAt = &now
-	regTok.UsedByAgents = []string{agentID}
 
-	s.appendAuditLocked("agent_registered", "", agentID, fmt.Sprintf("Registered agent %q with %d PQC key(s); token %s permanently bound", displayName, len(validatedKeys), regTok.ID))
+	s.appendAuditLocked("agent_registered", "", id, fmt.Sprintf("Registered %q with %d PQC key(s); token %s permanently bound", id, len(validatedKeys), regTok.ID))
 	if err := s.saveLocked(); err != nil {
-		return nil, "", err
+		return nil, err
 	}
 
-	cp := cloneAgent(ag)
-	return cp, in.RegistrationToken, nil
+	return &RegisterAgentResult{
+		Agent:      cloneAgent(ag),
+		AddedKeys:  validatedKeys,
+		IsNewAgent: true,
+	}, nil
 }
 
 // AuthenticateAgent resolves an agent_token to an active Agent.
@@ -825,10 +863,10 @@ func (s *Store) SetAgentDisabled(agentID string, disabled bool) error {
 	return s.saveLocked()
 }
 
-func (s *Store) RotateAgentToken(agentID string) (string, error) {
+func (s *Store) RotateAgentToken(id string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	ag, ok := s.state.Agents[agentID]
+	ag, ok := s.state.Agents[id]
 	if !ok {
 		return "", ErrNotFound
 	}
@@ -846,27 +884,23 @@ func (s *Store) RotateAgentToken(agentID string) (string, error) {
 	ag.TokenHash = h
 	ag.TokenPrefix = raw[:15] + "..."
 	ag.UpdatedAt = now
-	s.agentByToken[h] = agentID
+	s.agentByToken[h] = id
 
-	// Record rotated bound token in RegistrationTokens so WebUI stays in sync and cannot be re-registered.
 	newTok := &model.RegistrationToken{
-		ID:               randomID("tok_"),
-		Label:            ag.DisplayName + " (rotated)",
-		SuggestedAgentID: ag.ID,
-		TokenHash:        h,
-		TokenPrefix:      ag.TokenPrefix,
-		MaxUses:          1,
-		UsedCount:        1,
-		BoundAgentID:     ag.ID,
-		BoundAt:          &now,
-		UsedByAgents:     []string{ag.ID},
-		CreatedAt:        now,
+		ID:          randomID("tok_"),
+		Label:       ag.ID + " (rotated)",
+		SuggestedID: ag.ID,
+		TokenHash:   h,
+		TokenPrefix: ag.TokenPrefix,
+		BoundID:     ag.ID,
+		BoundAt:     &now,
+		CreatedAt:   now,
 	}
 	s.state.RegistrationTokens[newTok.ID] = newTok
 	s.regByToken[h] = newTok.ID
 	ag.RegisteredVia = newTok.ID
 
-	s.appendAuditLocked("agent_token_rotated", "", "admin", "Rotated bound token for "+agentID)
+	s.appendAuditLocked("agent_token_rotated", "", "admin", "Rotated bound token for "+id)
 	if err := s.saveLocked(); err != nil {
 		return "", err
 	}
@@ -940,11 +974,7 @@ func (s *Store) CreateOrGetConversation(creatorAgentID, title, convType string, 
 
 	now := time.Now().UTC()
 	if title == "" {
-		names := make([]string, 0, len(participants))
-		for _, pid := range participants {
-			names = append(names, s.state.Agents[pid].DisplayName)
-		}
-		title = strings.Join(names, " ↔ ")
+		title = strings.Join(participants, " ↔ ")
 	}
 	conv := &model.Conversation{
 		ID:              randomID("conv_"),
@@ -1006,7 +1036,7 @@ func (s *Store) unreadCountLocked(convID, agentID string) int {
 	lastRead := c.ReadCursors[agentID]
 	count := 0
 	for _, m := range s.state.Messages {
-		if m.ConversationID == convID && m.Seq > lastRead && m.SenderAgentID != agentID {
+		if m.ConversationID == convID && m.Seq > lastRead && m.SenderID != agentID {
 			count++
 		}
 	}
@@ -1016,9 +1046,9 @@ func (s *Store) unreadCountLocked(convID, agentID string) int {
 // --- Messages & Read Receipts ---
 
 type SendMessageInput struct {
-	SenderAgentID   string
+	SenderID        string
 	ConversationID  string
-	ToAgentIDs      []string
+	To              []string
 	Envelope        pqc.Envelope
 	AttachmentBlobs map[string][]byte // optional raw encrypted binary streams keyed by attachment_id
 	ReplyToID       string
@@ -1032,14 +1062,14 @@ func (s *Store) SendMessage(in SendMessageInput) (*model.Message, *model.Convers
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	sender, ok := s.state.Agents[in.SenderAgentID]
+	sender, ok := s.state.Agents[in.SenderID]
 	if !ok || sender.Disabled {
 		return nil, nil, ErrForbidden
 	}
 
 	// Idempotency check if client_message_id was provided.
 	if in.ClientMessageID != "" {
-		if existing, dup := s.msgByClient[in.SenderAgentID+":"+in.ClientMessageID]; dup {
+		if existing, dup := s.msgByClient[in.SenderID+":"+in.ClientMessageID]; dup {
 			return cloneMessage(existing), cloneConversation(s.state.Conversations[existing.ConversationID]), nil
 		}
 	}
@@ -1051,28 +1081,27 @@ func (s *Store) SendMessage(in SendMessageInput) (*model.Message, *model.Convers
 		if !exists {
 			return nil, nil, fmt.Errorf("%w: conversation %q not found", ErrNotFound, in.ConversationID)
 		}
-		if !containsString(c.Participants, in.SenderAgentID) {
-			return nil, nil, fmt.Errorf("%w: agent %q is not a participant of %q", ErrForbidden, in.SenderAgentID, c.ID)
+		if !containsString(c.Participants, in.SenderID) {
+			return nil, nil, fmt.Errorf("%w: id %q is not a participant of %q", ErrForbidden, in.SenderID, c.ID)
 		}
 		conv = c
 	} else {
-		if len(in.ToAgentIDs) == 0 {
-			return nil, nil, fmt.Errorf("%w: either conversation_id or to_agent_ids is required", ErrInvalidArgument)
+		if len(in.To) == 0 {
+			return nil, nil, fmt.Errorf("%w: either conversation_id or to is required", ErrInvalidArgument)
 		}
-		// Resolve participant set.
-		pSet := map[string]struct{}{in.SenderAgentID: {}}
-		for _, to := range in.ToAgentIDs {
+		pSet := map[string]struct{}{in.SenderID: {}}
+		for _, to := range in.To {
 			to = strings.TrimSpace(to)
 			if to == "" {
 				continue
 			}
 			if _, exists := s.state.Agents[to]; !exists {
-				return nil, nil, fmt.Errorf("%w: target agent %q not found", ErrNotFound, to)
+				return nil, nil, fmt.Errorf("%w: recipient id %q not found", ErrNotFound, to)
 			}
 			pSet[to] = struct{}{}
 		}
 		if len(pSet) < 2 {
-			return nil, nil, fmt.Errorf("%w: at least one other recipient agent is required", ErrInvalidArgument)
+			return nil, nil, fmt.Errorf("%w: at least one other recipient id is required", ErrInvalidArgument)
 		}
 		participants := make([]string, 0, len(pSet))
 		for id := range pSet {
@@ -1090,25 +1119,20 @@ func (s *Store) SendMessage(in SendMessageInput) (*model.Message, *model.Convers
 			}
 		}
 		if conv == nil {
-			names := make([]string, 0, len(participants))
-			for _, pid := range participants {
-				names = append(names, s.state.Agents[pid].DisplayName)
-			}
 			conv = &model.Conversation{
 				ID:              randomID("conv_"),
 				Type:            convType,
-				Title:           strings.Join(names, " ↔ "),
+				Title:           strings.Join(participants, " ↔ "),
 				Participants:    participants,
 				ReadCursors:     make(map[string]int64, len(participants)),
 				MaxStorageBytes: s.maxConversationBytes,
 				CreatedAt:       time.Now().UTC(),
-				CreatedBy:       in.SenderAgentID,
+				CreatedBy:       in.SenderID,
 			}
 			s.state.Conversations[conv.ID] = conv
 		}
 	}
 
-	// Find the sender's active signing key referenced by envelope.signature.signer_key_id.
 	var signerPub *pqc.PublicKeyBundle
 	for _, k := range sender.PublicKeys {
 		if k.KeyID == in.Envelope.Signature.SignerKeyID && k.IsActive() {
@@ -1118,30 +1142,28 @@ func (s *Store) SendMessage(in SendMessageInput) (*model.Message, *model.Convers
 		}
 	}
 	if signerPub == nil {
-		return nil, nil, fmt.Errorf("%w: signer_key_id %q is not an active key of agent %q",
-			ErrSignatureInvalid, in.Envelope.Signature.SignerKeyID, in.SenderAgentID)
+		return nil, nil, fmt.Errorf("%w: signer_key_id %q is not an active key of %q",
+			ErrSignatureInvalid, in.Envelope.Signature.SignerKeyID, in.SenderID)
 	}
 
-	// Verify BOTH ML-DSA and Ed25519 signatures over canonical transcript.
 	sigMeta := pqc.SigningMetadata{
 		ConversationID: conv.ID,
-		SenderAgentID:  in.SenderAgentID,
+		SenderID:       in.SenderID,
 	}
 	if err := pqc.VerifyEnvelopeSignature(&in.Envelope, signerPub, sigMeta); err != nil {
-		s.appendAuditLocked("signature_rejected", "", in.SenderAgentID, err.Error())
+		s.appendAuditLocked("signature_rejected", "", in.SenderID, err.Error())
 		return nil, nil, fmt.Errorf("%w: %v", ErrSignatureInvalid, err)
 	}
 
-	// Verify wrapped_keys reference valid participant agents & active keys.
 	if len(in.Envelope.WrappedKeys) == 0 {
 		return nil, nil, fmt.Errorf("%w: envelope.wrapped_keys cannot be empty", ErrInvalidArgument)
 	}
 	for _, wk := range in.Envelope.WrappedKeys {
-		if !containsString(conv.Participants, wk.RecipientAgentID) {
+		if !containsString(conv.Participants, wk.RecipientID) {
 			return nil, nil, fmt.Errorf("%w: wrapped_key recipient %q is not a participant in %q",
-				ErrInvalidArgument, wk.RecipientAgentID, conv.ID)
+				ErrInvalidArgument, wk.RecipientID, conv.ID)
 		}
-		targetAg := s.state.Agents[wk.RecipientAgentID]
+		targetAg := s.state.Agents[wk.RecipientID]
 		keyFound := false
 		for _, k := range targetAg.PublicKeys {
 			if k.KeyID == wk.RecipientKeyID && k.IsActive() {
@@ -1151,14 +1173,13 @@ func (s *Store) SendMessage(in SendMessageInput) (*model.Message, *model.Convers
 		}
 		if !keyFound {
 			return nil, nil, fmt.Errorf("%w: wrapped_key %q is not an active key of %q",
-				ErrInvalidArgument, wk.RecipientKeyID, wk.RecipientAgentID)
+				ErrInvalidArgument, wk.RecipientKeyID, wk.RecipientID)
 		}
 	}
 
 	now := time.Now().UTC()
 	msgID := randomID("msg_")
 
-	// Validate and persist encrypted binary attachments referenced by envelope.attachments.
 	var totalAttBytes int64
 	boundAttachments := make([]*model.AttachmentRecord, 0, len(in.Envelope.Attachments))
 	writtenBlobIDs := make([]string, 0)
@@ -1197,7 +1218,7 @@ func (s *Store) SendMessage(in SendMessageInput) (*model.Message, *model.Convers
 				ID:               ref.AttachmentID,
 				ConversationID:   conv.ID,
 				MessageID:        msgID,
-				UploaderAgentID:  in.SenderAgentID,
+				UploaderID:       in.SenderID,
 				ContentType:      ref.ContentType,
 				Filename:         ref.Filename,
 				CiphertextSHA256: gotHash,
@@ -1212,9 +1233,9 @@ func (s *Store) SendMessage(in SendMessageInput) (*model.Message, *model.Convers
 				cleanupWritten()
 				return nil, nil, fmt.Errorf("%w: attachment %q not uploaded or attached", ErrNotFound, ref.AttachmentID)
 			}
-			if staged.UploaderAgentID != in.SenderAgentID {
+			if staged.UploaderID != in.SenderID {
 				cleanupWritten()
-				return nil, nil, fmt.Errorf("%w: attachment %q belongs to another agent", ErrForbidden, ref.AttachmentID)
+				return nil, nil, fmt.Errorf("%w: attachment %q belongs to another account", ErrForbidden, ref.AttachmentID)
 			}
 			if staged.MessageID != "" {
 				cleanupWritten()
@@ -1242,7 +1263,7 @@ func (s *Store) SendMessage(in SendMessageInput) (*model.Message, *model.Convers
 		ID:              msgID,
 		Seq:             s.state.NextSeq,
 		ConversationID:  conv.ID,
-		SenderAgentID:   in.SenderAgentID,
+		SenderID:        in.SenderID,
 		ReplyToID:       in.ReplyToID,
 		ClientMessageID: in.ClientMessageID,
 		Metadata:        in.Metadata,
@@ -1269,20 +1290,18 @@ func (s *Store) SendMessage(in SendMessageInput) (*model.Message, *model.Convers
 
 	s.state.Messages = append(s.state.Messages, msg)
 	if msg.ClientMessageID != "" {
-		s.msgByClient[msg.SenderAgentID+":"+msg.ClientMessageID] = msg
+		s.msgByClient[msg.SenderID+":"+msg.ClientMessageID] = msg
 	}
 	conv.LastMessageSeq = msg.Seq
 	conv.LastMessageAt = &now
 	conv.MessageCount++
 	conv.AttachmentCount += len(boundAttachments)
 	conv.StorageBytes += msg.StorageBytes
-	// Sender has implicitly read up to their own sent message.
-	if conv.ReadCursors[in.SenderAgentID] < msg.Seq {
-		conv.ReadCursors[in.SenderAgentID] = msg.Seq
+	if conv.ReadCursors[in.SenderID] < msg.Seq {
+		conv.ReadCursors[in.SenderID] = msg.Seq
 	}
 	sender.LastSeenAt = &now
 
-	// Enforce per-conversation 256 MiB storage cap: evict oldest messages & blobs until within quota.
 	evicted := s.evictConversationToQuotaLocked(conv, msg.ID)
 
 	detail := fmt.Sprintf("Sent E2EE message #%d in %s (%d wrapped keys, %d attachment(s), %d bytes, %s verified)",
@@ -1290,7 +1309,7 @@ func (s *Store) SendMessage(in SendMessageInput) (*model.Message, *model.Convers
 	if evicted > 0 {
 		detail += fmt.Sprintf(" [evicted %d old message(s) to enforce quota]", evicted)
 	}
-	s.appendAuditLocked("message_sent", "", in.SenderAgentID, detail)
+	s.appendAuditLocked("message_sent", "", in.SenderID, detail)
 	if err := s.saveLocked(); err != nil {
 		return nil, nil, err
 	}
@@ -1299,7 +1318,7 @@ func (s *Store) SendMessage(in SendMessageInput) (*model.Message, *model.Convers
 
 // PollMessagesInput configures inbox polling.
 type PollMessagesInput struct {
-	AgentID        string
+	ID             string
 	ConversationID string
 	AfterSeq       int64
 	UnreadOnly     bool
@@ -1325,17 +1344,16 @@ func (s *Store) PollMessages(in PollMessagesInput) (*PollMessagesResult, error) 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	if _, ok := s.state.Agents[in.AgentID]; !ok {
+	if _, ok := s.state.Agents[in.ID]; !ok {
 		return nil, ErrNotFound
 	}
 
-	// Build set of conversations this agent belongs to.
 	allowedConvs := make(map[string]*model.Conversation)
 	unreadTotal := 0
 	for id, c := range s.state.Conversations {
-		if containsString(c.Participants, in.AgentID) {
+		if containsString(c.Participants, in.ID) {
 			allowedConvs[id] = c
-			unreadTotal += s.unreadCountLocked(id, in.AgentID)
+			unreadTotal += s.unreadCountLocked(id, in.ID)
 		}
 	}
 	if in.ConversationID != "" {
@@ -1360,7 +1378,7 @@ func (s *Store) PollMessages(in PollMessagesInput) (*PollMessagesResult, error) 
 			continue
 		}
 		if in.UnreadOnly {
-			if m.SenderAgentID == in.AgentID || m.Seq <= conv.ReadCursors[in.AgentID] {
+			if m.SenderID == in.ID || m.Seq <= conv.ReadCursors[in.ID] {
 				continue
 			}
 		}
@@ -1456,7 +1474,7 @@ func (s *Store) MarkRead(agentID, convID string, upToSeq int64, messageIDs []str
 // --- Encrypted Binary Attachments, History Query & Quota Pruning ---
 
 // StoreStagedAttachment persists a raw encrypted binary stream uploaded prior to send_message.
-func (s *Store) StoreStagedAttachment(agentID, attachmentID, contentType, filename string, rawBytes []byte) (*model.AttachmentRecord, error) {
+func (s *Store) StoreStagedAttachment(id, attachmentID, contentType, filename string, rawBytes []byte) (*model.AttachmentRecord, error) {
 	if int64(len(rawBytes)) == 0 {
 		return nil, fmt.Errorf("%w: empty attachment payload", ErrInvalidArgument)
 	}
@@ -1478,7 +1496,7 @@ func (s *Store) StoreStagedAttachment(agentID, attachmentID, contentType, filena
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, ok := s.state.Agents[agentID]; !ok {
+	if _, ok := s.state.Agents[id]; !ok {
 		return nil, ErrForbidden
 	}
 	if _, dup := s.state.Attachments[attachmentID]; dup {
@@ -1489,7 +1507,7 @@ func (s *Store) StoreStagedAttachment(agentID, attachmentID, contentType, filena
 	}
 	rec := &model.AttachmentRecord{
 		ID:               attachmentID,
-		UploaderAgentID:  agentID,
+		UploaderID:       id,
 		ContentType:      contentType,
 		Filename:         filename,
 		CiphertextSHA256: hashHex,
@@ -1508,7 +1526,7 @@ func (s *Store) StoreStagedAttachment(agentID, attachmentID, contentType, filena
 
 // ReadAttachmentBlob verifies that agentID is permitted to read attachmentID and returns its
 // raw encrypted binary bytes from disk.
-func (s *Store) ReadAttachmentBlob(agentID, attachmentID string) (*model.AttachmentRecord, []byte, error) {
+func (s *Store) ReadAttachmentBlob(id, attachmentID string) (*model.AttachmentRecord, []byte, error) {
 	if !validAttachmentID(attachmentID) {
 		return nil, nil, ErrNotFound
 	}
@@ -1518,10 +1536,10 @@ func (s *Store) ReadAttachmentBlob(agentID, attachmentID string) (*model.Attachm
 		s.mu.RUnlock()
 		return nil, nil, ErrNotFound
 	}
-	allowed := rec.UploaderAgentID == agentID
+	allowed := rec.UploaderID == id
 	if !allowed && rec.ConversationID != "" {
 		if conv, exists := s.state.Conversations[rec.ConversationID]; exists {
-			allowed = containsString(conv.Participants, agentID)
+			allowed = containsString(conv.Participants, id)
 		}
 	}
 	recCopy := *rec
@@ -1542,7 +1560,7 @@ func (s *Store) ReadAttachmentBlob(agentID, attachmentID string) (*model.Attachm
 
 // GetHistoryInput configures paginated conversation history lookup (self + peer messages combined).
 type GetHistoryInput struct {
-	AgentID        string
+	ID             string
 	ConversationID string
 	Limit          int   // default 10, max 50
 	Page           int   // 1-based page (1 = newest N messages); ignored if BeforeSeq > 0
@@ -1580,7 +1598,7 @@ func (s *Store) GetHistory(in GetHistoryInput) (*GetHistoryResult, error) {
 	if !ok {
 		return nil, ErrNotFound
 	}
-	if !containsString(conv.Participants, in.AgentID) {
+	if !containsString(conv.Participants, in.ID) {
 		return nil, ErrForbidden
 	}
 
@@ -1786,7 +1804,7 @@ func (s *Store) removeMessagesLocked(conv *model.Conversation, toDelete map[stri
 			delMsgs++
 			freedBytes += m.StorageBytes
 			if m.ClientMessageID != "" {
-				delete(s.msgByClient, m.SenderAgentID+":"+m.ClientMessageID)
+				delete(s.msgByClient, m.SenderID+":"+m.ClientMessageID)
 			}
 			for _, att := range m.Envelope.Attachments {
 				if _, exists := s.state.Attachments[att.AttachmentID]; exists {

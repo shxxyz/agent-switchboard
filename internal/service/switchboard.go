@@ -11,9 +11,9 @@ import (
 	"github.com/shxxyz/agent-switchboard/internal/store"
 )
 
-// WSStatusProvider checks whether an agent currently has an active WebSocket connection.
+// WSStatusProvider checks whether an account currently has an active WebSocket connection.
 type WSStatusProvider interface {
-	IsAgentConnected(agentID string) bool
+	IsAgentConnected(id string) bool
 }
 
 // Switchboard implements all core agent messaging operations shared across MCP, REST HTTP, and WS.
@@ -27,19 +27,20 @@ func New(st *store.Store, bus *events.Bus, wsStatus WSStatusProvider) *Switchboa
 	return &Switchboard{st: st, bus: bus, ws: wsStatus}
 }
 
-func (sb *Switchboard) isWSConnected(agentID string) bool {
+func (sb *Switchboard) isWSConnected(id string) bool {
 	if sb.ws == nil {
 		return false
 	}
-	return sb.ws.IsAgentConnected(agentID)
+	return sb.ws.IsAgentConnected(id)
 }
 
-// RegisterResult is returned after a successful agent registration.
+// RegisterResult is returned after initial registration or subsequent key append.
 type RegisterResult struct {
-	AgentID     string                  `json:"agent_id"`
-	DisplayName string                  `json:"display_name"`
+	Action      string                  `json:"action"` // "registered" | "keys_added"
+	ID          string                  `json:"id"`
 	TokenBound  bool                    `json:"token_bound"`
 	TokenPrefix string                  `json:"token_prefix"`
+	AddedKeys   []model.PublicKeyRecord `json:"added_keys"`
 	PublicKeys  []model.PublicKeyRecord `json:"public_keys"`
 	Endpoints   EndpointsInfo           `json:"endpoints"`
 	CryptoSpec  CryptoSpecInfo          `json:"crypto_spec"`
@@ -84,39 +85,51 @@ func DefaultEndpoints(baseHTTP, baseWS string) EndpointsInfo {
 	}
 }
 
-// RegisterAgent registers a new agent using a WebUI-generated registration token and PQC public keys.
+// RegisterAgent registers a new account using a WebUI-issued token + lowercase slug id + self-generated PQC public keys,
+// OR appends additional public keys to the already-bound account when called again (id omitted/immutable).
 func (sb *Switchboard) RegisterAgent(in store.RegisterAgentInput, baseHTTP, baseWS string) (*RegisterResult, error) {
-	ag, _, err := sb.st.RegisterAgent(in)
+	res, err := sb.st.RegisterAgent(in)
 	if err != nil {
 		return nil, err
 	}
+	ag := res.Agent
 
-	// Notify other agents (and WebUI monitor) that a new peer joined the switchboard.
 	allAgents := sb.st.ListAgents()
 	ids := make([]string, 0, len(allAgents))
 	for _, a := range allAgents {
 		ids = append(ids, a.ID)
 	}
-	sb.bus.PublishToAgents(ids, events.Event{
-		Type:      "agent.registered",
-		AgentID:   ag.ID,
-		Timestamp: ag.CreatedAt,
-		Payload: map[string]any{
-			"agent_id":     ag.ID,
-			"display_name": ag.DisplayName,
-			"key_count":    len(ag.PublicKeys),
-		},
-	})
+
+	action := "registered"
+	notice := "Registration succeeded. Your token is permanently bound to this id (immutable). Use the same token to authenticate send_message, poll_messages, get_history, mark_read, and WSS calls. You may call register_agent again (omitting id) to append additional public keys."
+	if res.IsNewAgent {
+		sb.bus.PublishToAgents(ids, events.Event{
+			Type:      "agent.registered",
+			ID:        ag.ID,
+			Timestamp: ag.CreatedAt,
+			Payload: map[string]any{
+				"id":        ag.ID,
+				"key_count": len(ag.PublicKeys),
+			},
+		})
+	} else {
+		action = "keys_added"
+		notice = "Additional public key(s) appended to your bound account. Account id remains unchanged."
+		for _, k := range res.AddedKeys {
+			sb.broadcastKeyEvent(ag.ID, "added", k.KeyID)
+		}
+	}
 
 	return &RegisterResult{
-		AgentID:     ag.ID,
-		DisplayName: ag.DisplayName,
+		Action:      action,
+		ID:          ag.ID,
 		TokenBound:  true,
 		TokenPrefix: ag.TokenPrefix,
+		AddedKeys:   res.AddedKeys,
 		PublicKeys:  ag.PublicKeys,
 		Endpoints:   DefaultEndpoints(baseHTTP, baseWS),
 		CryptoSpec:  DefaultCryptoSpec(),
-		Notice:      "Registration succeeded. This token is now permanently bound to your agent account and CANNOT be used to register again. Keep using this exact same token (Authorization: Bearer <token> or token/auth_token argument) to authenticate all send_message, poll_messages, get_history, mark_read, and WSS calls.",
+		Notice:      notice,
 	}, nil
 }
 
@@ -126,7 +139,7 @@ type SendResult struct {
 	Seq               int64     `json:"seq"`
 	ConversationID    string    `json:"conversation_id"`
 	ConversationType  string    `json:"conversation_type"`
-	DeliveredToAgents []string  `json:"delivered_to_agents"`
+	DeliveredTo       []string  `json:"delivered_to"`
 	WrappedKeyCount   int       `json:"wrapped_key_count"`
 	AttachmentCount   int       `json:"attachment_count"`
 	StorageBytes      int64     `json:"storage_bytes"`
@@ -147,15 +160,15 @@ func (sb *Switchboard) SendMessage(in store.SendMessageInput) (*SendResult, erro
 		Type:           "message.created",
 		Seq:            msg.Seq,
 		ConversationID: conv.ID,
-		AgentID:        msg.SenderAgentID,
+		ID:             msg.SenderID,
 		Timestamp:      msg.CreatedAt,
 		Payload:        msg,
 	})
 
 	recipients := make([]string, 0, len(conv.Participants))
-	for _, pid := range conv.Participants {
-		if pid != msg.SenderAgentID {
-			recipients = append(recipients, pid)
+	for _, p := range conv.Participants {
+		if p != msg.SenderID {
+			recipients = append(recipients, p)
 		}
 	}
 
@@ -164,7 +177,7 @@ func (sb *Switchboard) SendMessage(in store.SendMessageInput) (*SendResult, erro
 		Seq:               msg.Seq,
 		ConversationID:    conv.ID,
 		ConversationType:  conv.Type,
-		DeliveredToAgents: recipients,
+		DeliveredTo:       recipients,
 		WrappedKeyCount:   len(msg.Envelope.WrappedKeys),
 		AttachmentCount:   len(msg.Envelope.Attachments),
 		StorageBytes:      msg.StorageBytes,
@@ -177,25 +190,25 @@ func (sb *Switchboard) SendMessage(in store.SendMessageInput) (*SendResult, erro
 
 // GetHistory returns paginated conversation history (both sent and received messages combined).
 func (sb *Switchboard) GetHistory(in store.GetHistoryInput) (*store.GetHistoryResult, error) {
-	sb.st.TouchAgentSeen(in.AgentID)
+	sb.st.TouchAgentSeen(in.ID)
 	return sb.st.GetHistory(in)
 }
 
 // UploadAttachment stores a raw encrypted binary attachment stream staged for send_message.
-func (sb *Switchboard) UploadAttachment(agentID, attachmentID, contentType, filename string, rawBytes []byte) (*model.AttachmentRecord, error) {
-	sb.st.TouchAgentSeen(agentID)
-	return sb.st.StoreStagedAttachment(agentID, attachmentID, contentType, filename, rawBytes)
+func (sb *Switchboard) UploadAttachment(id, attachmentID, contentType, filename string, rawBytes []byte) (*model.AttachmentRecord, error) {
+	sb.st.TouchAgentSeen(id)
+	return sb.st.StoreStagedAttachment(id, attachmentID, contentType, filename, rawBytes)
 }
 
-// DownloadAttachment returns an encrypted binary attachment stream if agentID is authorized.
-func (sb *Switchboard) DownloadAttachment(agentID, attachmentID string) (*model.AttachmentRecord, []byte, error) {
-	sb.st.TouchAgentSeen(agentID)
-	return sb.st.ReadAttachmentBlob(agentID, attachmentID)
+// DownloadAttachment returns an encrypted binary attachment stream if id is authorized.
+func (sb *Switchboard) DownloadAttachment(id, attachmentID string) (*model.AttachmentRecord, []byte, error) {
+	sb.st.TouchAgentSeen(id)
+	return sb.st.ReadAttachmentBlob(id, attachmentID)
 }
 
 // PollInput extends store.PollMessagesInput with optional HTTP long-polling wait duration.
 type PollInput struct {
-	AgentID        string
+	ID             string
 	ConversationID string
 	AfterSeq       int64
 	UnreadOnly     bool
@@ -204,7 +217,7 @@ type PollInput struct {
 }
 
 type PollResponse struct {
-	AgentID     string           `json:"agent_id"`
+	ID          string           `json:"id"`
 	Messages    []*model.Message `json:"messages"`
 	NextSeq     int64            `json:"next_seq"`
 	HasMore     bool             `json:"has_more"`
@@ -214,11 +227,11 @@ type PollResponse struct {
 
 // PollMessages fetches matching messages immediately, or long-polls up to 30s if wait_seconds > 0.
 func (sb *Switchboard) PollMessages(ctx context.Context, in PollInput) (*PollResponse, error) {
-	sb.st.TouchAgentSeen(in.AgentID)
+	sb.st.TouchAgentSeen(in.ID)
 
 	query := func() (*store.PollMessagesResult, error) {
 		return sb.st.PollMessages(store.PollMessagesInput{
-			AgentID:        in.AgentID,
+			ID:             in.ID,
 			ConversationID: in.ConversationID,
 			AfterSeq:       in.AfterSeq,
 			UnreadOnly:     in.UnreadOnly,
@@ -226,14 +239,13 @@ func (sb *Switchboard) PollMessages(ctx context.Context, in PollInput) (*PollRes
 		})
 	}
 
-	// Subscribe BEFORE first check when long-polling to avoid missing an event in the race window.
 	var evCh <-chan events.Event
 	var unsub func()
 	if in.WaitSeconds > 0 {
 		if in.WaitSeconds > 30 {
 			in.WaitSeconds = 30
 		}
-		evCh, unsub = sb.bus.SubscribeAgent(in.AgentID, 16)
+		evCh, unsub = sb.bus.SubscribeAgent(in.ID, 16)
 		defer unsub()
 	}
 
@@ -269,7 +281,7 @@ func (sb *Switchboard) PollMessages(ctx context.Context, in PollInput) (*PollRes
 	}
 
 	return &PollResponse{
-		AgentID:     in.AgentID,
+		ID:          in.ID,
 		Messages:    res.Messages,
 		NextSeq:     res.NextSeq,
 		HasMore:     res.HasMore,
@@ -280,15 +292,15 @@ func (sb *Switchboard) PollMessages(ctx context.Context, in PollInput) (*PollRes
 
 type MarkReadResult struct {
 	ConversationID  string    `json:"conversation_id"`
-	AgentID         string    `json:"agent_id"`
+	ID              string    `json:"id"`
 	LastReadSeq     int64     `json:"last_read_seq"`
 	UnreadRemaining int       `json:"unread_remaining"`
 	MarkedAt        time.Time `json:"marked_at"`
 }
 
 // MarkRead updates the read cursor and broadcasts a read-receipt event.
-func (sb *Switchboard) MarkRead(agentID, convID string, upToSeq int64, messageIDs []string) (*MarkReadResult, error) {
-	cursor, rem, conv, err := sb.st.MarkRead(agentID, convID, upToSeq, messageIDs)
+func (sb *Switchboard) MarkRead(id, convID string, upToSeq int64, messageIDs []string) (*MarkReadResult, error) {
+	cursor, rem, conv, err := sb.st.MarkRead(id, convID, upToSeq, messageIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -297,18 +309,18 @@ func (sb *Switchboard) MarkRead(agentID, convID string, upToSeq int64, messageID
 		Type:           "message.read",
 		Seq:            cursor,
 		ConversationID: conv.ID,
-		AgentID:        agentID,
+		ID:             id,
 		Timestamp:      now,
 		Payload: map[string]any{
 			"conversation_id":  conv.ID,
-			"agent_id":         agentID,
+			"id":               id,
 			"last_read_seq":    cursor,
 			"unread_remaining": rem,
 		},
 	})
 	return &MarkReadResult{
 		ConversationID:  conv.ID,
-		AgentID:         agentID,
+		ID:              id,
 		LastReadSeq:     cursor,
 		UnreadRemaining: rem,
 		MarkedAt:        now,
@@ -317,13 +329,12 @@ func (sb *Switchboard) MarkRead(agentID, convID string, upToSeq int64, messageID
 
 // ParticipantInfo enriches a conversation participant with their active PQC public keys & status.
 type ParticipantInfo struct {
-	AgentID      string                  `json:"agent_id"`
-	DisplayName  string                  `json:"display_name"`
-	Description  string                  `json:"description,omitempty"`
-	WSConnected  bool                    `json:"ws_connected"`
-	LastSeenAt   *time.Time              `json:"last_seen_at,omitempty"`
-	LastReadSeq  int64                   `json:"last_read_seq"`
-	ActiveKeys   []model.PublicKeyRecord `json:"active_public_keys,omitempty"`
+	ID          string                  `json:"id"`
+	Description string                  `json:"description,omitempty"`
+	WSConnected bool                    `json:"ws_connected"`
+	LastSeenAt  *time.Time              `json:"last_seen_at,omitempty"`
+	LastReadSeq int64                   `json:"last_read_seq"`
+	ActiveKeys  []model.PublicKeyRecord `json:"active_public_keys,omitempty"`
 }
 
 // ConversationInfo provides full conversation metadata, read cursors, unread counts, storage usage, and peer keys.
@@ -350,11 +361,11 @@ type ConversationsResponse struct {
 	CryptoSpec    CryptoSpecInfo     `json:"crypto_spec"`
 }
 
-// ListConversations returns all conversations for agentID along with unread counts,
+// ListConversations returns all conversations for id along with unread counts,
 // participants' active PQC public keys, and optional peer directory.
-func (sb *Switchboard) ListConversations(agentID, filterConvID string, includeKeys, includeDirectory bool, baseHTTP, baseWS string) (*ConversationsResponse, error) {
-	sb.st.TouchAgentSeen(agentID)
-	selfAg, err := sb.st.GetAgent(agentID)
+func (sb *Switchboard) ListConversations(id, filterConvID string, includeKeys, includeDirectory bool, baseHTTP, baseWS string) (*ConversationsResponse, error) {
+	sb.st.TouchAgentSeen(id)
+	selfAg, err := sb.st.GetAgent(id)
 	if err != nil {
 		return nil, err
 	}
@@ -365,7 +376,7 @@ func (sb *Switchboard) ListConversations(agentID, filterConvID string, includeKe
 		agentMap[a.ID] = a
 	}
 
-	convs := sb.st.ListConversationsForAgent(agentID)
+	convs := sb.st.ListConversationsForAgent(id)
 	convInfos := make([]ConversationInfo, 0, len(convs))
 	for _, c := range convs {
 		if filterConvID != "" && c.ID != filterConvID {
@@ -374,12 +385,11 @@ func (sb *Switchboard) ListConversations(agentID, filterConvID string, includeKe
 		parts := make([]ParticipantInfo, 0, len(c.Participants))
 		for _, pid := range c.Participants {
 			pi := ParticipantInfo{
-				AgentID:     pid,
+				ID:          pid,
 				WSConnected: sb.isWSConnected(pid),
 				LastReadSeq: c.ReadCursors[pid],
 			}
 			if ag, ok := agentMap[pid]; ok {
-				pi.DisplayName = ag.DisplayName
 				pi.Description = ag.Description
 				pi.LastSeenAt = ag.LastSeenAt
 				if includeKeys {
@@ -393,7 +403,7 @@ func (sb *Switchboard) ListConversations(agentID, filterConvID string, includeKe
 			Type:            c.Type,
 			Title:           c.Title,
 			Participants:    parts,
-			UnreadCount:     sb.st.UnreadCountForAgent(c.ID, agentID),
+			UnreadCount:     sb.st.UnreadCountForAgent(c.ID, id),
 			LastMessageSeq:  c.LastMessageSeq,
 			LastMessageAt:   c.LastMessageAt,
 			MessageCount:    c.MessageCount,
@@ -427,8 +437,8 @@ func (sb *Switchboard) ListConversations(agentID, filterConvID string, includeKe
 }
 
 // CreateConversation creates a direct or multi-agent group conversation and returns participant keys.
-func (sb *Switchboard) CreateConversation(creatorAgentID, title, convType string, participantIDs []string) (*ConversationInfo, bool, error) {
-	conv, created, err := sb.st.CreateOrGetConversation(creatorAgentID, title, convType, participantIDs)
+func (sb *Switchboard) CreateConversation(creatorID, title, convType string, participants []string) (*ConversationInfo, bool, error) {
+	conv, created, err := sb.st.CreateOrGetConversation(creatorID, title, convType, participants)
 	if err != nil {
 		return nil, false, err
 	}
@@ -436,7 +446,7 @@ func (sb *Switchboard) CreateConversation(creatorAgentID, title, convType string
 		sb.bus.PublishToAgents(conv.Participants, events.Event{
 			Type:           "conversation.created",
 			ConversationID: conv.ID,
-			AgentID:        creatorAgentID,
+			ID:             creatorID,
 			Timestamp:      conv.CreatedAt,
 			Payload:        conv,
 		})
@@ -448,8 +458,7 @@ func (sb *Switchboard) CreateConversation(creatorAgentID, title, convType string
 			continue
 		}
 		parts = append(parts, ParticipantInfo{
-			AgentID:     ag.ID,
-			DisplayName: ag.DisplayName,
+			ID:          ag.ID,
 			Description: ag.Description,
 			WSConnected: sb.isWSConnected(ag.ID),
 			LastSeenAt:  ag.LastSeenAt,
@@ -462,7 +471,7 @@ func (sb *Switchboard) CreateConversation(creatorAgentID, title, convType string
 		Type:            conv.Type,
 		Title:           conv.Title,
 		Participants:    parts,
-		UnreadCount:     sb.st.UnreadCountForAgent(conv.ID, creatorAgentID),
+		UnreadCount:     sb.st.UnreadCountForAgent(conv.ID, creatorID),
 		LastMessageSeq:  conv.LastMessageSeq,
 		LastMessageAt:   conv.LastMessageAt,
 		MessageCount:    conv.MessageCount,
@@ -473,43 +482,43 @@ func (sb *Switchboard) CreateConversation(creatorAgentID, title, convType string
 	}, created, nil
 }
 
-// ManageKeys lets an agent list, add (multi-key / rotation), or revoke its PQC public keys.
-func (sb *Switchboard) ManageKeys(agentID, action string, key *pqc.PublicKeyBundle, revokeKeyID string) (any, error) {
+// ManageKeys lets an account list, add (multi-key / rotation), or revoke its PQC public keys.
+func (sb *Switchboard) ManageKeys(id, action string, key *pqc.PublicKeyBundle, revokeKeyID string) (any, error) {
 	switch action {
 	case "list", "":
-		ag, err := sb.st.GetAgent(agentID)
+		ag, err := sb.st.GetAgent(id)
 		if err != nil {
 			return nil, err
 		}
 		return map[string]any{
-			"agent_id":    ag.ID,
+			"id":          ag.ID,
 			"public_keys": ag.PublicKeys,
 		}, nil
 	case "add":
 		if key == nil {
 			return nil, fmt.Errorf("%w: key object is required for action 'add'", store.ErrInvalidArgument)
 		}
-		rec, err := sb.st.AddAgentKey(agentID, *key)
+		rec, err := sb.st.AddAgentKey(id, *key)
 		if err != nil {
 			return nil, err
 		}
-		sb.broadcastKeyEvent(agentID, "added", rec.KeyID)
+		sb.broadcastKeyEvent(id, "added", rec.KeyID)
 		return map[string]any{"status": "added", "key": rec}, nil
 	case "revoke":
 		if revokeKeyID == "" {
 			return nil, fmt.Errorf("%w: key_id is required for action 'revoke'", store.ErrInvalidArgument)
 		}
-		if err := sb.st.RevokeAgentKey(agentID, revokeKeyID); err != nil {
+		if err := sb.st.RevokeAgentKey(id, revokeKeyID); err != nil {
 			return nil, err
 		}
-		sb.broadcastKeyEvent(agentID, "revoked", revokeKeyID)
+		sb.broadcastKeyEvent(id, "revoked", revokeKeyID)
 		return map[string]any{"status": "revoked", "key_id": revokeKeyID}, nil
 	default:
 		return nil, fmt.Errorf("%w: unsupported action %q (use list, add, revoke)", store.ErrInvalidArgument, action)
 	}
 }
 
-func (sb *Switchboard) broadcastKeyEvent(agentID, op, keyID string) {
+func (sb *Switchboard) broadcastKeyEvent(id, op, keyID string) {
 	all := sb.st.ListAgents()
 	ids := make([]string, 0, len(all))
 	for _, a := range all {
@@ -517,10 +526,10 @@ func (sb *Switchboard) broadcastKeyEvent(agentID, op, keyID string) {
 	}
 	sb.bus.PublishToAgents(ids, events.Event{
 		Type:      "agent.key_updated",
-		AgentID:   agentID,
+		ID:        id,
 		Timestamp: time.Now().UTC(),
 		Payload: map[string]any{
-			"agent_id":  agentID,
+			"id":        id,
 			"operation": op,
 			"key_id":    keyID,
 		},
@@ -530,7 +539,6 @@ func (sb *Switchboard) broadcastKeyEvent(agentID, op, keyID string) {
 func (sb *Switchboard) agentToView(ag *model.Agent) model.AgentView {
 	return model.AgentView{
 		ID:           ag.ID,
-		DisplayName:  ag.DisplayName,
 		Description:  ag.Description,
 		Capabilities: ag.Capabilities,
 		PublicKeys:   ag.PublicKeys,

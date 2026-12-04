@@ -200,6 +200,8 @@ func writeErr(w http.ResponseWriter, status int, code, msg string) {
 
 func writeStoreErr(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, store.ErrIDImmutable):
+		writeErr(w, http.StatusConflict, "id_immutable", err.Error())
 	case errors.Is(err, store.ErrTokenAlreadyBound):
 		writeErr(w, http.StatusConflict, "token_already_bound", err.Error())
 	case errors.Is(err, store.ErrInvalidToken):

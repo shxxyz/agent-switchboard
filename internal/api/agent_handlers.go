@@ -26,23 +26,18 @@ func (s *Server) handleAgentRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		RegistrationToken string                `json:"registration_token"`
-		Token             string                `json:"token"`
-		AgentID           string                `json:"agent_id"`
-		DisplayName       string                `json:"display_name"`
-		Description       string                `json:"description"`
-		Capabilities      []string              `json:"capabilities"`
-		PublicKeys        []pqc.PublicKeyBundle `json:"public_keys"`
-		PublicKey         *pqc.PublicKeyBundle  `json:"public_key"`
+		Token        string                `json:"token"`
+		ID           string                `json:"id"`
+		Description  string                `json:"description"`
+		Capabilities []string              `json:"capabilities"`
+		PublicKeys   []pqc.PublicKeyBundle `json:"public_keys"`
+		PublicKey    *pqc.PublicKeyBundle  `json:"public_key"`
 	}
 	if err := decodeJSON(r, &req, maxAPIBodyBytes); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
-	regTok := strings.TrimSpace(req.RegistrationToken)
-	if regTok == "" {
-		regTok = strings.TrimSpace(req.Token)
-	}
+	regTok := strings.TrimSpace(req.Token)
 	if regTok == "" {
 		regTok = security.ExtractBearerToken(r)
 	}
@@ -52,21 +47,24 @@ func (s *Server) handleAgentRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	baseHTTP, baseWS := deriveBaseURLs(r)
 	res, err := s.svc.RegisterAgent(store.RegisterAgentInput{
-		RegistrationToken: regTok,
-		AgentID:           req.AgentID,
-		DisplayName:       req.DisplayName,
-		Description:       req.Description,
-		Capabilities:      req.Capabilities,
-		PublicKeys:        keys,
+		Token:        regTok,
+		ID:           req.ID,
+		Description:  req.Description,
+		Capabilities: req.Capabilities,
+		PublicKeys:   keys,
 	}, baseHTTP, baseWS)
 	if err != nil {
 		if errors.Is(err, store.ErrInvalidToken) {
-			s.guard.RecordAuthFailure(r, "invalid registration_token on HTTP /register")
+			s.guard.RecordAuthFailure(r, "invalid token on HTTP /register")
 		}
 		writeStoreErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, res)
+	status := http.StatusCreated
+	if res.Action == "keys_added" {
+		status = http.StatusOK
+	}
+	writeJSON(w, status, res)
 }
 
 func (s *Server) handleInboxSend(w http.ResponseWriter, r *http.Request) {
@@ -81,8 +79,7 @@ func (s *Server) handleInboxSend(w http.ResponseWriter, r *http.Request) {
 
 	var req struct {
 		ConversationID  string            `json:"conversation_id"`
-		ToAgentIDs      []string          `json:"to_agent_ids"`
-		ToAgentID       string            `json:"to_agent_id"`
+		To              []string          `json:"to"`
 		Envelope        pqc.Envelope      `json:"envelope"`
 		AttachmentBlobs map[string]string `json:"attachment_blobs"`
 		ReplyToID       string            `json:"reply_to_message_id"`
@@ -158,14 +155,10 @@ func (s *Server) handleInboxSend(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	toIDs := req.ToAgentIDs
-	if req.ToAgentID != "" {
-		toIDs = append(toIDs, req.ToAgentID)
-	}
 	res, err := s.svc.SendMessage(store.SendMessageInput{
-		SenderAgentID:   ag.ID,
+		SenderID:        ag.ID,
 		ConversationID:  req.ConversationID,
-		ToAgentIDs:      toIDs,
+		To:              req.To,
 		Envelope:        req.Envelope,
 		AttachmentBlobs: rawBlobs,
 		ReplyToID:       req.ReplyToID,
@@ -199,7 +192,7 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 	beforeSeq, _ := strconv.ParseInt(q.Get("before_seq"), 10, 64)
 
 	res, err := s.svc.GetHistory(store.GetHistoryInput{
-		AgentID:        ag.ID,
+		ID:             ag.ID,
 		ConversationID: convID,
 		Limit:          limit,
 		Page:           page,
@@ -294,7 +287,7 @@ func (s *Server) handleInboxPoll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	in := service.PollInput{AgentID: ag.ID}
+	in := service.PollInput{ID: ag.ID}
 	if r.Method == http.MethodPost {
 		var body struct {
 			ConversationID string `json:"conversation_id"`
@@ -380,15 +373,15 @@ func (s *Server) handleConversations(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, res)
 	case http.MethodPost:
 		var req struct {
-			Title               string   `json:"title"`
-			Type                string   `json:"type"`
-			ParticipantAgentIDs []string `json:"participant_agent_ids"`
+			Title        string   `json:"title"`
+			Type         string   `json:"type"`
+			Participants []string `json:"participants"`
 		}
 		if err := decodeJSON(r, &req, 64*1024); err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid_json", err.Error())
 			return
 		}
-		info, created, err := s.svc.CreateConversation(ag.ID, req.Title, req.Type, req.ParticipantAgentIDs)
+		info, created, err := s.svc.CreateConversation(ag.ID, req.Title, req.Type, req.Participants)
 		if err != nil {
 			writeStoreErr(w, err)
 			return
@@ -445,8 +438,8 @@ func (s *Server) requireAgent(w http.ResponseWriter, r *http.Request) (*struct{ 
 	tok := security.ExtractBearerToken(r)
 	ag, err := s.st.AuthenticateAgent(tok)
 	if err != nil {
-		s.guard.RecordAuthFailure(r, "invalid agent_token on "+r.URL.Path)
-		writeErr(w, http.StatusUnauthorized, "unauthorized", "Valid agent_token required in Authorization: Bearer header")
+		s.guard.RecordAuthFailure(r, "invalid token on "+r.URL.Path)
+		writeErr(w, http.StatusUnauthorized, "unauthorized", "Valid bound token required in Authorization: Bearer header")
 		return nil, false
 	}
 	return &struct{ ID string }{ID: ag.ID}, true

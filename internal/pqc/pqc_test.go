@@ -55,16 +55,16 @@ func TestHybridPQC_MultiKeyAndGroupChat(t *testing.T) {
 	aad := []byte("conv_group_01")
 	meta := SigningMetadata{
 		ConversationID: "conv_group_01",
-		SenderAgentID:  "chatgpt-dots",
+		SenderID:       "chatgpt-dots",
 	}
 
 	// Encrypt once to ALL keys of ALL recipients (including sender's own keys for history sync)
 	targets := []RecipientTarget{
-		{AgentID: "chatgpt-dots", KeyID: dotsKey1.KeyID, EncryptionAlgorithm: dotsKey1.EncryptionAlgorithm, EncryptionPublicKey: dotsKey1.EncryptionPublicKey},
-		{AgentID: "chatgpt-dots", KeyID: dotsKey2.KeyID, EncryptionAlgorithm: dotsKey2.EncryptionAlgorithm, EncryptionPublicKey: dotsKey2.EncryptionPublicKey},
-		{AgentID: "meta-muse", KeyID: museKey1.KeyID, EncryptionAlgorithm: museKey1.EncryptionAlgorithm, EncryptionPublicKey: museKey1.EncryptionPublicKey},
-		{AgentID: "meta-muse", KeyID: museKey2.KeyID, EncryptionAlgorithm: museKey2.EncryptionAlgorithm, EncryptionPublicKey: museKey2.EncryptionPublicKey},
-		{AgentID: "gemini", KeyID: geminiKey.KeyID, EncryptionAlgorithm: geminiKey.EncryptionAlgorithm, EncryptionPublicKey: geminiKey.EncryptionPublicKey},
+		{ID: "chatgpt-dots", KeyID: dotsKey1.KeyID, EncryptionAlgorithm: dotsKey1.EncryptionAlgorithm, EncryptionPublicKey: dotsKey1.EncryptionPublicKey},
+		{ID: "chatgpt-dots", KeyID: dotsKey2.KeyID, EncryptionAlgorithm: dotsKey2.EncryptionAlgorithm, EncryptionPublicKey: dotsKey2.EncryptionPublicKey},
+		{ID: "meta-muse", KeyID: museKey1.KeyID, EncryptionAlgorithm: museKey1.EncryptionAlgorithm, EncryptionPublicKey: museKey1.EncryptionPublicKey},
+		{ID: "meta-muse", KeyID: museKey2.KeyID, EncryptionAlgorithm: museKey2.EncryptionAlgorithm, EncryptionPublicKey: museKey2.EncryptionPublicKey},
+		{ID: "gemini", KeyID: geminiKey.KeyID, EncryptionAlgorithm: geminiKey.EncryptionAlgorithm, EncryptionPublicKey: geminiKey.EncryptionPublicKey},
 	}
 
 	env, err := SealEnvelope(plaintext, aad, targets, dotsKey1, meta)
@@ -116,12 +116,12 @@ func TestHybridPQC_BothSignatureComponentsEnforced(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	meta := SigningMetadata{ConversationID: "conv_1", SenderAgentID: "chatgpt-dots"}
+	meta := SigningMetadata{ConversationID: "conv_1", SenderID: "chatgpt-dots"}
 	env, err := SealEnvelope(
 		[]byte("hello post-quantum world"),
 		nil,
 		[]RecipientTarget{{
-			AgentID:             "meta-muse",
+			ID:                  "meta-muse",
 			KeyID:               recipient.KeyID,
 			EncryptionAlgorithm: recipient.EncryptionAlgorithm,
 			EncryptionPublicKey: recipient.EncryptionPublicKey,
@@ -158,7 +158,7 @@ func TestHybridPQC_BothSignatureComponentsEnforced(t *testing.T) {
 	}
 
 	// 3. Replay into a different conversation -> MUST fail
-	wrongConvMeta := SigningMetadata{ConversationID: "conv_other", SenderAgentID: "chatgpt-dots"}
+	wrongConvMeta := SigningMetadata{ConversationID: "conv_other", SenderID: "chatgpt-dots"}
 	if err := VerifyEnvelopeSignature(env, &senderPub, wrongConvMeta); err == nil {
 		t.Fatal("expected verification to fail on conversation_id replay")
 	}
@@ -185,7 +185,7 @@ func TestHybridPQC_EncryptedImageAttachment(t *testing.T) {
 
 	// Minimal PNG header + payload bytes
 	fakePNG := append([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}, bytes.Repeat([]byte{0x42, 0x7f, 0x13}, 512)...)
-	meta := SigningMetadata{ConversationID: "conv_img", SenderAgentID: "chatgpt-dots"}
+	meta := SigningMetadata{ConversationID: "conv_img", SenderID: "chatgpt-dots"}
 
 	env, encBlobs, err := SealEnvelopeWithAttachments(
 		[]byte("Here is the architecture diagram screenshot"),
@@ -197,7 +197,7 @@ func TestHybridPQC_EncryptedImageAttachment(t *testing.T) {
 			Data:         fakePNG,
 		}},
 		[]RecipientTarget{{
-			AgentID:             "meta-muse",
+			ID:                  "meta-muse",
 			KeyID:               recipient.KeyID,
 			EncryptionAlgorithm: recipient.EncryptionAlgorithm,
 			EncryptionPublicKey: recipient.EncryptionPublicKey,

@@ -192,9 +192,9 @@ func runCryptoCLI(args []string) {
 	case "seal":
 		fs := flag.NewFlagSet("seal", flag.ExitOnError)
 		senderKey := fs.String("sender-key", "", "Path to sender private KeyBundle JSON")
-		senderID := fs.String("sender-id", "", "Sender agent_id")
+		sender := fs.String("sender", "", "Sender id (lowercase slug)")
 		convID := fs.String("conversation-id", "", "Target conversation_id")
-		recipientsFile := fs.String("recipients", "", "Path to JSON array of pqc.RecipientTarget")
+		recipientsFile := fs.String("recipients", "", "Path to JSON array of pqc.RecipientTarget (all group/direct recipients and their keys)")
 		message := fs.String("message", "", "Plaintext message (or read from stdin if omitted)")
 		attachFile := fs.String("attach", "", "Optional image/file path to encrypt as a raw binary stream")
 		blobOutDir := fs.String("blob-out-dir", ".", "Directory to write encrypted binary attachment .bin file(s)")
@@ -231,7 +231,7 @@ func runCryptoCLI(args []string) {
 		}
 		env, encBlobs, err := pqc.SealEnvelopeWithAttachments(plaintext, []byte(*convID), plainAtts, targets, kb, pqc.SigningMetadata{
 			ConversationID: *convID,
-			SenderAgentID:  *senderID,
+			SenderID:       *sender,
 		})
 		if err != nil {
 			log.Fatalf("seal failed: %v", err)
@@ -248,10 +248,10 @@ func runCryptoCLI(args []string) {
 
 	case "open":
 		fs := flag.NewFlagSet("open", flag.ExitOnError)
-		keyFile := fs.String("key", "", "Path to recipient private KeyBundle JSON")
-		agentID := fs.String("agent-id", "", "Recipient agent_id")
+		keyFile := fs.String("key", "", "Path to your private KeyBundle JSON")
+		id := fs.String("id", "", "Optional: your own lowercase id to match in wrapped_keys (auto-matched by key_id if omitted)")
 		senderPubFile := fs.String("sender-pub", "", "Optional path to sender PublicKeyBundle JSON to verify hybrid signature")
-		senderID := fs.String("sender-id", "", "Sender agent_id (required if --sender-pub is set)")
+		sender := fs.String("sender", "", "Sender id (required if --sender-pub is set)")
 		convID := fs.String("conversation-id", "", "Conversation ID (required if --sender-pub is set)")
 		envFile := fs.String("envelope", "", "Path to Envelope JSON (or stdin if omitted)")
 		blobInDir := fs.String("blob-dir", "", "Optional directory containing <attachment_id>.bin files to decrypt")
@@ -294,9 +294,9 @@ func runCryptoCLI(args []string) {
 				}
 			}
 		}
-		plain, _, decBlobs, err := pqc.OpenEnvelopeWithAttachments(&env, encBlobs, *agentID, kb, senderPub, pqc.SigningMetadata{
+		plain, _, decBlobs, err := pqc.OpenEnvelopeWithAttachments(&env, encBlobs, *id, kb, senderPub, pqc.SigningMetadata{
 			ConversationID: *convID,
-			SenderAgentID:  *senderID,
+			SenderID:       *sender,
 		})
 		if err != nil {
 			log.Fatalf("open failed: %v", err)

@@ -216,10 +216,10 @@ async function loadTokens() {
     <tr>
       <td><strong>${esc(t.label)}</strong></td>
       <td><code>${esc(t.token_prefix)}</code></td>
-      <td>${t.suggested_agent_id ? `<code>${esc(t.suggested_agent_id)}</code>` : '-'}</td>
+      <td>${t.suggested_id ? `<code>${esc(t.suggested_id)}</code>` : '-'}</td>
       <td><span class="badge ${cls}">${esc(label)}</span></td>
-      <td>${t.bound_agent_id ? `<code>${esc(t.bound_agent_id)}</code>` : '<span class="muted">未注册</span>'}</td>
-      <td>${t.bound_agent_id ? '<span class="muted">已绑定（长期有效）</span>' : (t.expires_at ? esc(fmtTime(t.expires_at)) : '永不过期')}</td>
+      <td>${t.bound_id ? `<code>${esc(t.bound_id)}</code>` : '<span class="muted">未注册</span>'}</td>
+      <td>${t.bound_id ? '<span class="muted">已绑定（长期有效）</span>' : (t.expires_at ? esc(fmtTime(t.expires_at)) : '永不过期')}</td>
       <td class="action-btns">
         ${(t.status === 'active' || t.status === 'bound') ? `<button class="btn btn-sm btn-secondary" onclick="revokeToken('${esc(t.token_id)}')">吊销</button>` : ''}
         <button class="btn btn-sm btn-danger" onclick="deleteToken('${esc(t.token_id)}')">删除</button>
@@ -236,8 +236,7 @@ document.getElementById('create-token-form').addEventListener('submit', async (e
       method: 'POST',
       body: JSON.stringify({
         label: document.getElementById('tok-label').value.trim(),
-        suggested_agent_id: document.getElementById('tok-agent-id').value.trim(),
-        max_uses: 1,
+        suggested_id: document.getElementById('tok-id').value.trim(),
         ttl_seconds: parseInt(document.getElementById('tok-ttl').value, 10) || 0
       })
     });
@@ -245,7 +244,7 @@ document.getElementById('create-token-form').addEventListener('submit', async (e
     document.getElementById('new-token-prompt').textContent = res.agent_prompt;
     document.getElementById('new-token-box').classList.remove('hidden');
     document.getElementById('tok-label').value = '';
-    document.getElementById('tok-agent-id').value = '';
+    document.getElementById('tok-id').value = '';
     showToast('已生成注册 Token');
     await loadTokens();
   } catch (err) {
@@ -278,7 +277,7 @@ async function loadAgents() {
     <div class="agent-card">
       <div class="agent-top">
         <div>
-          <div class="agent-name">${esc(ag.display_name)} <code style="margin-left:6px">${esc(ag.agent_id)}</code></div>
+          <div class="agent-name"><code>${esc(ag.id)}</code></div>
           <div class="muted" style="font-size:12px; margin-top:4px">${esc(ag.description || '无描述')}</div>
         </div>
         <div class="action-btns">
@@ -290,12 +289,12 @@ async function loadAgents() {
         Token 前缀: <code>${esc(ag.token_prefix)}</code> · 最近活跃: ${esc(fmtTime(ag.last_seen_at))}
       </div>
       <div class="action-btns" style="margin-top:10px">
-        <button class="btn btn-sm btn-secondary" onclick="rotateAgentToken('${esc(ag.agent_id)}')">轮换 Access Token</button>
-        <button class="btn btn-sm btn-secondary" onclick="toggleAgentDisabled('${esc(ag.agent_id)}', ${!ag.disabled})">${ag.disabled ? '启用' : '禁用'}</button>
-        <button class="btn btn-sm btn-danger" onclick="deleteAgent('${esc(ag.agent_id)}')">删除</button>
+        <button class="btn btn-sm btn-secondary" onclick="rotateAgentToken('${esc(ag.id)}')">轮换绑定 Token</button>
+        <button class="btn btn-sm btn-secondary" onclick="toggleAgentDisabled('${esc(ag.id)}', ${!ag.disabled})">${ag.disabled ? '启用' : '禁用'}</button>
+        <button class="btn btn-sm btn-danger" onclick="deleteAgent('${esc(ag.id)}')">删除</button>
       </div>
       <div class="key-list">
-        <div class="muted" style="font-size:12px; font-weight:600">已注册后量子公钥 (${ag.public_keys.length} 个):</div>
+        <div class="muted" style="font-size:12px; font-weight:600">已上报后量子公钥 (${ag.public_keys.length} 个):</div>
         ${ag.public_keys.map(k => `
           <div class="key-item">
             <div class="key-item-top">
@@ -304,7 +303,7 @@ async function loadAgents() {
                 ${k.label ? `<span class="muted" style="margin-left:6px">${esc(k.label)}</span>` : ''}
               </div>
               <div class="action-btns">
-                ${k.revoked_at ? '<span class="badge badge-danger">已吊销</span>' : `<span class="badge badge-ok">有效</span><button class="btn btn-sm btn-danger" onclick="revokeAgentKey('${esc(ag.agent_id)}','${esc(k.key_id)}')">吊销公钥</button>`}
+                ${k.revoked_at ? '<span class="badge badge-danger">已吊销</span>' : `<span class="badge badge-ok">有效</span><button class="btn btn-sm btn-danger" onclick="revokeAgentKey('${esc(ag.id)}','${esc(k.key_id)}')">吊销公钥</button>`}
               </div>
             </div>
             <div><span class="badge badge-pqc">${esc(k.encryption_algorithm)}</span> <span class="badge badge-pqc">${esc(k.signing_algorithm)}</span></div>
@@ -421,7 +420,7 @@ async function loadLedger(convID) {
     <div class="ledger-msg">
       <div class="ledger-meta">
         <div>
-          <strong>#${m.seq}</strong> · 发送者: <code>${esc(m.sender_agent_id)}</code> · <span class="muted">${esc(fmtTime(m.created_at))}</span> · <span class="muted">${fmtBytes(m.storage_bytes)}</span>
+          <strong>#${m.seq}</strong> · 发送者: <code>${esc(m.sender_id)}</code> · <span class="muted">${esc(fmtTime(m.created_at))}</span> · <span class="muted">${fmtBytes(m.storage_bytes)}</span>
         </div>
         <div>
           <span class="badge badge-ok">✓ ${esc(m.envelope.signature.algorithm)} 验签通过</span>
@@ -434,7 +433,7 @@ async function loadLedger(convID) {
         </div>
       ` : ''}
       <div class="muted" style="font-size:12px; margin-bottom:6px">
-        目标公钥: ${m.envelope.wrapped_keys.map(w => `<code>${esc(w.recipient_agent_id)}/${esc(w.recipient_key_id)}</code>`).join(' ')}
+        目标公钥: ${m.envelope.wrapped_keys.map(w => `<code>${esc(w.recipient_id)}/${esc(w.recipient_key_id)}</code>`).join(' ')}
       </div>
       <div class="muted" style="font-size:11px">密文预览 (AES-256-GCM Ciphertext):</div>
       <pre>${esc((m.envelope.ciphertext || '').slice(0, 140))}${(m.envelope.ciphertext || '').length > 140 ? '…' : ''}</pre>
@@ -477,7 +476,7 @@ document.getElementById('create-conv-form').addEventListener('submit', async (e)
       body: JSON.stringify({
         title: document.getElementById('conv-title').value.trim(),
         type: document.getElementById('conv-type').value,
-        participant_agent_ids: participants
+        participants: participants
       })
     });
     document.getElementById('conv-title').value = '';

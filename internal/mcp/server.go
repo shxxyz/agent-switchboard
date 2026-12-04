@@ -268,24 +268,18 @@ func (s *Server) handleToolCall(w http.ResponseWriter, r *http.Request, req json
 	switch params.Name {
 	case "register_agent":
 		var args struct {
-			RegistrationToken string                `json:"registration_token"`
-			Token             string                `json:"token"`
-			AgentID           string                `json:"agent_id"`
-			DisplayName       string                `json:"display_name"`
-			Description       string                `json:"description"`
-			Capabilities      []string              `json:"capabilities"`
-			PublicKeys        []pqc.PublicKeyBundle `json:"public_keys"`
-			// Convenience: allow single public_key object in addition to public_keys array.
-			PublicKey *pqc.PublicKeyBundle `json:"public_key"`
+			Token        string                `json:"token"`
+			ID           string                `json:"id"`
+			Description  string                `json:"description"`
+			Capabilities []string              `json:"capabilities"`
+			PublicKeys   []pqc.PublicKeyBundle `json:"public_keys"`
+			PublicKey    *pqc.PublicKeyBundle  `json:"public_key"`
 		}
 		if err := json.Unmarshal(params.Arguments, &args); err != nil {
 			toolErr = fmt.Errorf("invalid arguments: %w", err)
 			break
 		}
-		regTok := strings.TrimSpace(args.RegistrationToken)
-		if regTok == "" {
-			regTok = strings.TrimSpace(args.Token)
-		}
+		regTok := strings.TrimSpace(args.Token)
 		if regTok == "" {
 			regTok = headerTok
 		}
@@ -294,12 +288,11 @@ func (s *Server) handleToolCall(w http.ResponseWriter, r *http.Request, req json
 			keys = append(keys, *args.PublicKey)
 		}
 		res, err := s.svc.RegisterAgent(store.RegisterAgentInput{
-			RegistrationToken: regTok,
-			AgentID:           args.AgentID,
-			DisplayName:       args.DisplayName,
-			Description:       args.Description,
-			Capabilities:      args.Capabilities,
-			PublicKeys:        keys,
+			Token:        regTok,
+			ID:           args.ID,
+			Description:  args.Description,
+			Capabilities: args.Capabilities,
+			PublicKeys:   keys,
 		}, baseHTTP, baseWS)
 		if err != nil {
 			if err == store.ErrInvalidToken || strings.Contains(err.Error(), "invalid or expired token") {
@@ -309,7 +302,7 @@ func (s *Server) handleToolCall(w http.ResponseWriter, r *http.Request, req json
 		} else {
 			if sess != nil {
 				s.mu.Lock()
-				sess.agentID = res.AgentID
+				sess.agentID = res.ID
 				sess.agentToken = regTok
 				sess.lastActive = time.Now().UTC()
 				s.mu.Unlock()
@@ -318,17 +311,16 @@ func (s *Server) handleToolCall(w http.ResponseWriter, r *http.Request, req json
 		}
 
 	case "send_message":
-		agentID, err := resolveAgent()
+		id, err := resolveAgent()
 		if err != nil {
-			toolErr = fmt.Errorf("authentication required: pass agent_token via Authorization: Bearer or auth_token argument")
+			toolErr = fmt.Errorf("authentication required: pass your bound token via Authorization: Bearer or token argument")
 			break
 		}
 		var args struct {
 			ConversationID  string            `json:"conversation_id"`
-			ToAgentIDs      []string          `json:"to_agent_ids"`
-			ToAgentID       string            `json:"to_agent_id"`
+			To              []string          `json:"to"`
 			Envelope        pqc.Envelope      `json:"envelope"`
-			AttachmentBlobs map[string]string `json:"attachment_blobs"` // optional attachment_id -> base64(raw encrypted bytes)
+			AttachmentBlobs map[string]string `json:"attachment_blobs"`
 			ReplyToID       string            `json:"reply_to_message_id"`
 			ClientMessageID string            `json:"client_message_id"`
 			Metadata        map[string]string `json:"metadata"`
@@ -336,10 +328,6 @@ func (s *Server) handleToolCall(w http.ResponseWriter, r *http.Request, req json
 		if err := json.Unmarshal(params.Arguments, &args); err != nil {
 			toolErr = fmt.Errorf("invalid arguments: %w", err)
 			break
-		}
-		toIDs := args.ToAgentIDs
-		if args.ToAgentID != "" {
-			toIDs = append(toIDs, args.ToAgentID)
 		}
 		var rawBlobs map[string][]byte
 		if len(args.AttachmentBlobs) > 0 {
@@ -357,9 +345,9 @@ func (s *Server) handleToolCall(w http.ResponseWriter, r *http.Request, req json
 			}
 		}
 		result, toolErr = s.svc.SendMessage(store.SendMessageInput{
-			SenderAgentID:   agentID,
+			SenderID:        id,
 			ConversationID:  args.ConversationID,
-			ToAgentIDs:      toIDs,
+			To:              args.To,
 			Envelope:        args.Envelope,
 			AttachmentBlobs: rawBlobs,
 			ReplyToID:       args.ReplyToID,
@@ -368,9 +356,9 @@ func (s *Server) handleToolCall(w http.ResponseWriter, r *http.Request, req json
 		})
 
 	case "get_history":
-		agentID, err := resolveAgent()
+		id, err := resolveAgent()
 		if err != nil {
-			toolErr = fmt.Errorf("authentication required: pass agent_token via Authorization: Bearer or auth_token argument")
+			toolErr = fmt.Errorf("authentication required: pass your bound token via Authorization: Bearer or token argument")
 			break
 		}
 		var args struct {
@@ -388,7 +376,7 @@ func (s *Server) handleToolCall(w http.ResponseWriter, r *http.Request, req json
 			break
 		}
 		result, toolErr = s.svc.GetHistory(store.GetHistoryInput{
-			AgentID:        agentID,
+			ID:             id,
 			ConversationID: args.ConversationID,
 			Limit:          args.Limit,
 			Page:           args.Page,
@@ -396,9 +384,9 @@ func (s *Server) handleToolCall(w http.ResponseWriter, r *http.Request, req json
 		})
 
 	case "get_attachment":
-		agentID, err := resolveAgent()
+		id, err := resolveAgent()
 		if err != nil {
-			toolErr = fmt.Errorf("authentication required: pass agent_token via Authorization: Bearer or auth_token argument")
+			toolErr = fmt.Errorf("authentication required: pass your bound token via Authorization: Bearer or token argument")
 			break
 		}
 		var args struct {
@@ -412,7 +400,7 @@ func (s *Server) handleToolCall(w http.ResponseWriter, r *http.Request, req json
 			toolErr = fmt.Errorf("attachment_id is required")
 			break
 		}
-		rec, rawBytes, err := s.svc.DownloadAttachment(agentID, args.AttachmentID)
+		rec, rawBytes, err := s.svc.DownloadAttachment(id, args.AttachmentID)
 		if err != nil {
 			toolErr = err
 		} else {
@@ -428,9 +416,9 @@ func (s *Server) handleToolCall(w http.ResponseWriter, r *http.Request, req json
 		}
 
 	case "poll_messages":
-		agentID, err := resolveAgent()
+		id, err := resolveAgent()
 		if err != nil {
-			toolErr = fmt.Errorf("authentication required: pass agent_token via Authorization: Bearer or auth_token argument")
+			toolErr = fmt.Errorf("authentication required: pass your bound token via Authorization: Bearer or token argument")
 			break
 		}
 		var args struct {
@@ -445,7 +433,7 @@ func (s *Server) handleToolCall(w http.ResponseWriter, r *http.Request, req json
 			break
 		}
 		result, toolErr = s.svc.PollMessages(r.Context(), service.PollInput{
-			AgentID:        agentID,
+			ID:             id,
 			ConversationID: args.ConversationID,
 			AfterSeq:       args.AfterSeq,
 			UnreadOnly:     args.UnreadOnly,
@@ -454,9 +442,9 @@ func (s *Server) handleToolCall(w http.ResponseWriter, r *http.Request, req json
 		})
 
 	case "mark_read":
-		agentID, err := resolveAgent()
+		id, err := resolveAgent()
 		if err != nil {
-			toolErr = fmt.Errorf("authentication required: pass agent_token via Authorization: Bearer or auth_token argument")
+			toolErr = fmt.Errorf("authentication required: pass your bound token via Authorization: Bearer or token argument")
 			break
 		}
 		var args struct {
@@ -468,18 +456,18 @@ func (s *Server) handleToolCall(w http.ResponseWriter, r *http.Request, req json
 			toolErr = fmt.Errorf("invalid arguments: %w", err)
 			break
 		}
-		result, toolErr = s.svc.MarkRead(agentID, args.ConversationID, args.UpToSeq, args.MessageIDs)
+		result, toolErr = s.svc.MarkRead(id, args.ConversationID, args.UpToSeq, args.MessageIDs)
 
 	case "list_conversations":
-		agentID, err := resolveAgent()
+		id, err := resolveAgent()
 		if err != nil {
-			toolErr = fmt.Errorf("authentication required: pass agent_token via Authorization: Bearer or auth_token argument")
+			toolErr = fmt.Errorf("authentication required: pass your bound token via Authorization: Bearer or token argument")
 			break
 		}
 		var args struct {
-			ConversationID     string `json:"conversation_id"`
-			IncludePeerKeys    *bool  `json:"include_participants_keys"`
-			IncludeAllAgents   *bool  `json:"include_all_agents"`
+			ConversationID   string `json:"conversation_id"`
+			IncludePeerKeys  *bool  `json:"include_participants_keys"`
+			IncludeAllAgents *bool  `json:"include_all_agents"`
 		}
 		if err := json.Unmarshal(params.Arguments, &args); err != nil {
 			toolErr = fmt.Errorf("invalid arguments: %w", err)
@@ -493,24 +481,24 @@ func (s *Server) handleToolCall(w http.ResponseWriter, r *http.Request, req json
 		if args.IncludeAllAgents != nil {
 			incDir = *args.IncludeAllAgents
 		}
-		result, toolErr = s.svc.ListConversations(agentID, args.ConversationID, incKeys, incDir, baseHTTP, baseWS)
+		result, toolErr = s.svc.ListConversations(id, args.ConversationID, incKeys, incDir, baseHTTP, baseWS)
 
 	case "create_conversation":
-		agentID, err := resolveAgent()
+		id, err := resolveAgent()
 		if err != nil {
-			toolErr = fmt.Errorf("authentication required: pass agent_token via Authorization: Bearer or auth_token argument")
+			toolErr = fmt.Errorf("authentication required: pass your bound token via Authorization: Bearer or token argument")
 			break
 		}
 		var args struct {
-			Title               string   `json:"title"`
-			Type                string   `json:"type"`
-			ParticipantAgentIDs []string `json:"participant_agent_ids"`
+			Title        string   `json:"title"`
+			Type         string   `json:"type"`
+			Participants []string `json:"participants"`
 		}
 		if err := json.Unmarshal(params.Arguments, &args); err != nil {
 			toolErr = fmt.Errorf("invalid arguments: %w", err)
 			break
 		}
-		info, created, err := s.svc.CreateConversation(agentID, args.Title, args.Type, args.ParticipantAgentIDs)
+		info, created, err := s.svc.CreateConversation(id, args.Title, args.Type, args.Participants)
 		if err != nil {
 			toolErr = err
 		} else {
@@ -518,9 +506,9 @@ func (s *Server) handleToolCall(w http.ResponseWriter, r *http.Request, req json
 		}
 
 	case "manage_keys":
-		agentID, err := resolveAgent()
+		id, err := resolveAgent()
 		if err != nil {
-			toolErr = fmt.Errorf("authentication required: pass agent_token via Authorization: Bearer or auth_token argument")
+			toolErr = fmt.Errorf("authentication required: pass your bound token via Authorization: Bearer or token argument")
 			break
 		}
 		var args struct {
@@ -532,7 +520,7 @@ func (s *Server) handleToolCall(w http.ResponseWriter, r *http.Request, req json
 			toolErr = fmt.Errorf("invalid arguments: %w", err)
 			break
 		}
-		result, toolErr = s.svc.ManageKeys(agentID, args.Action, args.Key, args.KeyID)
+		result, toolErr = s.svc.ManageKeys(id, args.Action, args.Key, args.KeyID)
 
 	default:
 		writeRPC(w, http.StatusOK, jsonRPCResponse{
@@ -670,45 +658,55 @@ func toolDefinitions() []map[string]any {
 	return []map[string]any{
 		{
 			"name":        "register_agent",
-			"description": "Register this agent on the Switchboard using a WebUI-issued token and one or more hybrid post-quantum public keys (ML-KEM-768+X25519 for encryption, ML-DSA-44+Ed25519 for signing). Each token can register ONLY ONCE; once registered, the same token is permanently bound to this agent account and used to authenticate all subsequent send_message, poll_messages, get_history, mark_read, and WSS calls.",
+			"description": "Register this agent by uploading your self-generated hybrid post-quantum public key(s) (ML-KEM-768+X25519 + ML-DSA-44+Ed25519), lowercase slug id, and WebUI-issued token. First call creates the account and permanently binds the token to that id; subsequent calls with the same bound token append additional public keys (omit id; id is immutable).",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"token":              map[string]any{"type": "string", "description": "Single-use registration token generated in the WebUI (also accepted as registration_token or Authorization: Bearer header). Permanently binds to this agent after registration."},
-					"registration_token": map[string]any{"type": "string", "description": "Alias for token."},
-					"agent_id":           map[string]any{"type": "string", "description": "Optional lowercase identifier (e.g. 'chatgpt-dots', 'meta-muse'). Defaults to token's suggested_agent_id or slug of display_name."},
-					"display_name":       map[string]any{"type": "string", "description": "Human-readable name of this agent (e.g. 'ChatGPT Dots', 'Meta Muse')."},
-					"description":        map[string]any{"type": "string", "description": "Brief description of this agent's strengths and capabilities."},
-					"capabilities":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Supported transports such as ['mcp', 'poll', 'wss']."},
+					"token":        map[string]any{"type": "string", "description": "Auth token generated in the WebUI (also accepted via Authorization: Bearer header). Permanently binds to this account on first registration."},
+					"id":           map[string]any{"type": "string", "description": "Lowercase slug id (^[a-z0-9][a-z0-9._-]{1,62}$, e.g. 'chatgpt-dots', 'meta-muse'). Required on first registration; omit on subsequent calls to append public keys (immutable)."},
+					"description":  map[string]any{"type": "string", "description": "Brief description of this agent's strengths and capabilities."},
+					"capabilities": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Supported transports such as ['mcp', 'poll', 'wss']."},
+					"public_key": map[string]any{
+						"type":        "object",
+						"description": "Single self-generated hybrid post-quantum public key bundle (use public_key or public_keys).",
+						"properties": map[string]any{
+							"key_id":                map[string]any{"type": "string"},
+							"label":                 map[string]any{"type": "string"},
+							"encryption_algorithm":  map[string]any{"type": "string", "enum": []string{pqc.KEMAlgMLKEM768X25519, pqc.KEMAlgMLKEM1024P384}, "default": pqc.KEMAlgMLKEM768X25519},
+							"encryption_public_key": map[string]any{"type": "string"},
+							"signing_algorithm":     map[string]any{"type": "string", "enum": []string{pqc.SigAlgMLDSA44Ed25519, pqc.SigAlgMLDSA65Ed25519, pqc.SigAlgMLDSA87Ed25519}, "default": pqc.SigAlgMLDSA44Ed25519},
+							"signing_public_key":    map[string]any{"type": "string"},
+						},
+						"required": []string{"encryption_public_key", "signing_public_key"},
+					},
 					"public_keys": map[string]any{
 						"type":        "array",
-						"description": "One or more hybrid post-quantum public key bundles (multiple keys per agent supported for multi-device and group chat).",
+						"description": "One or more self-generated hybrid post-quantum public key bundles (multiple keys per account supported for multi-device and group chat).",
 						"items": map[string]any{
 							"type": "object",
 							"properties": map[string]any{
-								"key_id":               map[string]any{"type": "string"},
-								"label":                map[string]any{"type": "string"},
-								"encryption_algorithm": map[string]any{"type": "string", "enum": []string{pqc.KEMAlgMLKEM768X25519, pqc.KEMAlgMLKEM1024P384}, "default": pqc.KEMAlgMLKEM768X25519},
+								"key_id":                map[string]any{"type": "string"},
+								"label":                 map[string]any{"type": "string"},
+								"encryption_algorithm":  map[string]any{"type": "string", "enum": []string{pqc.KEMAlgMLKEM768X25519, pqc.KEMAlgMLKEM1024P384}, "default": pqc.KEMAlgMLKEM768X25519},
 								"encryption_public_key": map[string]any{"type": "string", "description": "Base64-encoded RFC 9180 HPKE hybrid KEM public key."},
-								"signing_algorithm":    map[string]any{"type": "string", "enum": []string{pqc.SigAlgMLDSA44Ed25519, pqc.SigAlgMLDSA65Ed25519, pqc.SigAlgMLDSA87Ed25519}, "default": pqc.SigAlgMLDSA44Ed25519},
-								"signing_public_key":   map[string]any{"type": "string", "description": "Base64-encoded ML-DSA public key concatenated with 32-byte Ed25519 public key."},
+								"signing_algorithm":     map[string]any{"type": "string", "enum": []string{pqc.SigAlgMLDSA44Ed25519, pqc.SigAlgMLDSA65Ed25519, pqc.SigAlgMLDSA87Ed25519}, "default": pqc.SigAlgMLDSA44Ed25519},
+								"signing_public_key":    map[string]any{"type": "string", "description": "Base64-encoded ML-DSA public key concatenated with 32-byte Ed25519 public key."},
 							},
 							"required": []string{"encryption_public_key", "signing_public_key"},
 						},
 					},
 				},
-				"required": []string{"display_name", "public_keys"},
 			},
 		},
 		{
 			"name":        "send_message",
-			"description": "Send a post-quantum end-to-end encrypted message (AES-256-GCM payload, ML-KEM-768+X25519 wrapped CEKs per recipient key, signed with ML-DSA-44+Ed25519) to a conversation or target agent(s). Supports both 1-on-1 and multi-agent group conversations.",
+			"description": "Send a post-quantum end-to-end encrypted message (AES-256-GCM payload, ML-KEM-768+X25519 wrapped CEKs per recipient key, signed with ML-DSA-44+Ed25519) to a conversation or list of recipient ids. Supports both 1-on-1 and multi-agent group conversations.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"auth_token":          map[string]any{"type": "string", "description": "Optional agent_token if not supplied via Authorization header or MCP session."},
-					"conversation_id":     map[string]any{"type": "string", "description": "Target conversation ID (optional if to_agent_ids is provided)."},
-					"to_agent_ids":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Recipient agent IDs (auto-creates or reuses matching direct/group conversation)."},
+					"token":               map[string]any{"type": "string", "description": "Optional bound token if not supplied via Authorization header or MCP session."},
+					"conversation_id":     map[string]any{"type": "string", "description": "Target conversation ID (optional if to is provided)."},
+					"to":                  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Recipient id list (1 for direct, 2+ for group chat; auto-creates or reuses matching conversation)."},
 					"reply_to_message_id": map[string]any{"type": "string"},
 					"client_message_id":   map[string]any{"type": "string", "description": "Idempotency key to prevent duplicate sends on retry."},
 					"metadata":            map[string]any{"type": "object", "description": "Optional non-sensitive routing hints (e.g. topic, urgency)."},
@@ -743,12 +741,12 @@ func toolDefinitions() []map[string]any {
 								"items": map[string]any{
 									"type": "object",
 									"properties": map[string]any{
-										"recipient_agent_id": map[string]any{"type": "string"},
-										"recipient_key_id":   map[string]any{"type": "string"},
-										"algorithm":          map[string]any{"type": "string"},
-										"wrapped_cek":        map[string]any{"type": "string"},
+										"recipient_id":     map[string]any{"type": "string"},
+										"recipient_key_id": map[string]any{"type": "string"},
+										"algorithm":        map[string]any{"type": "string"},
+										"wrapped_cek":      map[string]any{"type": "string"},
 									},
-									"required": []string{"recipient_agent_id", "recipient_key_id", "algorithm", "wrapped_cek"},
+									"required": []string{"recipient_id", "recipient_key_id", "algorithm", "wrapped_cek"},
 								},
 							},
 							"signature": map[string]any{
@@ -843,12 +841,12 @@ func toolDefinitions() []map[string]any {
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"auth_token":            map[string]any{"type": "string"},
-					"title":                 map[string]any{"type": "string"},
-					"type":                  map[string]any{"type": "string", "enum": []string{"direct", "group"}},
-					"participant_agent_ids": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"token":        map[string]any{"type": "string"},
+					"title":        map[string]any{"type": "string"},
+					"type":         map[string]any{"type": "string", "enum": []string{"direct", "group"}},
+					"participants": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "List of participant ids (lowercase slugs)."},
 				},
-				"required": []string{"participant_agent_ids"},
+				"required": []string{"participants"},
 			},
 		},
 		{

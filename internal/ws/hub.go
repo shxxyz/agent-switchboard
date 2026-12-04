@@ -104,12 +104,11 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Send initial welcome frame.
 	_ = sendJSON(events.Event{
 		Type:      "system.connected",
-		AgentID:   ag.ID,
+		ID:        ag.ID,
 		Timestamp: time.Now().UTC(),
 		Payload: map[string]any{
-			"agent_id":     ag.ID,
-			"display_name": ag.DisplayName,
-			"protocol":     "agent-switchboard-ws-v1",
+			"id":       ag.ID,
+			"protocol": "agent-switchboard-ws-v1",
 		},
 	})
 
@@ -117,7 +116,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if afterStr := r.URL.Query().Get("after_seq"); afterStr != "" {
 		if afterSeq, err := strconv.ParseInt(afterStr, 10, 64); err == nil && afterSeq >= 0 {
 			if res, err := h.st.PollMessages(store.PollMessagesInput{
-				AgentID:  ag.ID,
+				ID:       ag.ID,
 				AfterSeq: afterSeq,
 				Limit:    100,
 			}); err == nil {
@@ -126,7 +125,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 						Type:           "message.created",
 						Seq:            m.Seq,
 						ConversationID: m.ConversationID,
-						AgentID:        m.SenderAgentID,
+						ID:             m.SenderID,
 						Timestamp:      m.CreatedAt,
 						Payload:        m,
 					})
@@ -158,7 +157,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				_ = sendJSON(events.Event{Type: "system.pong", Timestamp: time.Now().UTC()})
 			case "resume":
 				if res, err := h.st.PollMessages(store.PollMessagesInput{
-					AgentID:        ag.ID,
+					ID:             ag.ID,
 					ConversationID: cmd.ConversationID,
 					AfterSeq:       cmd.AfterSeq,
 					Limit:          100,
@@ -168,7 +167,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 							Type:           "message.created",
 							Seq:            m.Seq,
 							ConversationID: m.ConversationID,
-							AgentID:        m.SenderAgentID,
+							ID:             m.SenderID,
 							Timestamp:      m.CreatedAt,
 							Payload:        m,
 						})
@@ -181,11 +180,11 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 							Type:           "message.read",
 							Seq:            cursor,
 							ConversationID: conv.ID,
-							AgentID:        ag.ID,
+							ID:             ag.ID,
 							Timestamp:      time.Now().UTC(),
 							Payload: map[string]any{
 								"conversation_id":  conv.ID,
-								"agent_id":         ag.ID,
+								"id":               ag.ID,
 								"last_read_seq":    cursor,
 								"unread_remaining": rem,
 							},

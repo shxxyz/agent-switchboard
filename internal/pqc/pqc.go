@@ -66,10 +66,10 @@ type PublicKeyBundle struct {
 }
 
 // RecipientTarget identifies a single recipient public key to wrap the CEK for.
-// Passing multiple targets for the same agent supports multi-device/multi-key;
-// passing targets across multiple agents supports group chats natively.
+// Passing multiple targets for the same username supports multi-device/multi-key;
+// passing targets across multiple usernames supports group chats natively.
 type RecipientTarget struct {
-	AgentID             string `json:"agent_id"`
+	ID                  string `json:"id"`
 	KeyID               string `json:"key_id"`
 	EncryptionAlgorithm string `json:"encryption_algorithm"`
 	EncryptionPublicKey string `json:"encryption_public_key"`
@@ -77,10 +77,10 @@ type RecipientTarget struct {
 
 // WrappedKey holds the HPKE-encrypted 256-bit Content Encryption Key for one target public key.
 type WrappedKey struct {
-	RecipientAgentID string `json:"recipient_agent_id"`
-	RecipientKeyID   string `json:"recipient_key_id"`
-	Algorithm        string `json:"algorithm"`
-	WrappedCEK       string `json:"wrapped_cek"`
+	RecipientID    string `json:"recipient_id"`
+	RecipientKeyID string `json:"recipient_key_id"`
+	Algorithm      string `json:"algorithm"`
+	WrappedCEK     string `json:"wrapped_cek"`
 }
 
 // HybridSignature holds both the post-quantum ML-DSA signature and classical Ed25519 signature.
@@ -128,7 +128,7 @@ type Envelope struct {
 // replayed into a different conversation or impersonated as another sender.
 type SigningMetadata struct {
 	ConversationID string
-	SenderAgentID  string
+	SenderID       string
 }
 
 func mldsaParamsForAlg(alg string) (mldsa.Parameters, error) {
@@ -426,7 +426,7 @@ func SealEnvelopeWithAttachments(
 		if alg == "" {
 			alg = KEMAlgMLKEM768X25519
 		}
-		dedupKey := r.AgentID + ":" + r.KeyID
+		dedupKey := r.ID + ":" + r.KeyID
 		if _, dup := seen[dedupKey]; dup {
 			continue
 		}
@@ -434,26 +434,26 @@ func SealEnvelopeWithAttachments(
 
 		kem, err := hpkeKEMForAlg(alg)
 		if err != nil {
-			return nil, nil, fmt.Errorf("recipient %s/%s: %w", r.AgentID, r.KeyID, err)
+			return nil, nil, fmt.Errorf("recipient %s/%s: %w", r.ID, r.KeyID, err)
 		}
 		pubBytes, err := decodeBase64(r.EncryptionPublicKey)
 		if err != nil {
-			return nil, nil, fmt.Errorf("recipient %s/%s invalid public key: %w", r.AgentID, r.KeyID, err)
+			return nil, nil, fmt.Errorf("recipient %s/%s invalid public key: %w", r.ID, r.KeyID, err)
 		}
 		pk, err := kem.NewPublicKey(pubBytes)
 		if err != nil {
-			return nil, nil, fmt.Errorf("recipient %s/%s parse KEM key: %w", r.AgentID, r.KeyID, err)
+			return nil, nil, fmt.Errorf("recipient %s/%s parse KEM key: %w", r.ID, r.KeyID, err)
 		}
-		info := cekWrapInfo(r.AgentID, r.KeyID)
+		info := cekWrapInfo(r.ID, r.KeyID)
 		sealedCEK, err := hpke.Seal(pk, hpke.HKDFSHA256(), hpke.AES256GCM(), info, cek)
 		if err != nil {
-			return nil, nil, fmt.Errorf("recipient %s/%s HPKE seal: %w", r.AgentID, r.KeyID, err)
+			return nil, nil, fmt.Errorf("recipient %s/%s HPKE seal: %w", r.ID, r.KeyID, err)
 		}
 		wrapped = append(wrapped, WrappedKey{
-			RecipientAgentID: r.AgentID,
-			RecipientKeyID:   r.KeyID,
-			Algorithm:        alg,
-			WrappedCEK:       base64.StdEncoding.EncodeToString(sealedCEK),
+			RecipientID:    r.ID,
+			RecipientKeyID: r.KeyID,
+			Algorithm:      alg,
+			WrappedCEK:     base64.StdEncoding.EncodeToString(sealedCEK),
 		})
 	}
 
@@ -577,12 +577,12 @@ func VerifyEnvelopeSignature(env *Envelope, senderPub *PublicKeyBundle, meta Sig
 // decrypts the envelope using the recipient's hybrid KEM private key.
 func OpenEnvelope(
 	env *Envelope,
-	recipientAgentID string,
+	recipientUsername string,
 	recipientBundle *KeyBundle,
 	senderPub *PublicKeyBundle,
 	meta SigningMetadata,
 ) (plaintext []byte, aad []byte, err error) {
-	plaintext, aad, _, err = OpenEnvelopeWithAttachments(env, nil, recipientAgentID, recipientBundle, senderPub, meta)
+	plaintext, aad, _, err = OpenEnvelopeWithAttachments(env, nil, recipientUsername, recipientBundle, senderPub, meta)
 	return plaintext, aad, err
 }
 
@@ -591,7 +591,7 @@ func OpenEnvelope(
 func OpenEnvelopeWithAttachments(
 	env *Envelope,
 	encryptedBlobs map[string][]byte,
-	recipientAgentID string,
+	recipientUsername string,
 	recipientBundle *KeyBundle,
 	senderPub *PublicKeyBundle,
 	meta SigningMetadata,
@@ -608,7 +608,7 @@ func OpenEnvelopeWithAttachments(
 		}
 	}
 
-	cek, err := unwrapCEK(env, recipientAgentID, recipientBundle)
+	cek, err := unwrapCEK(env, recipientUsername, recipientBundle)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -686,18 +686,18 @@ func DecryptAttachmentStream(cek []byte, convID string, ref AttachmentRef, encry
 	return agcm.Open(nil, attNonce, encryptedBytes, attachmentAAD(convID, ref.AttachmentID))
 }
 
-func unwrapCEK(env *Envelope, recipientAgentID string, recipientBundle *KeyBundle) ([]byte, error) {
+func unwrapCEK(env *Envelope, recipientID string, recipientBundle *KeyBundle) ([]byte, error) {
 	var match *WrappedKey
 	for i := range env.WrappedKeys {
 		wk := &env.WrappedKeys[i]
 		if wk.RecipientKeyID == recipientBundle.KeyID &&
-			(recipientAgentID == "" || wk.RecipientAgentID == recipientAgentID) {
+			(recipientID == "" || wk.RecipientID == recipientID) {
 			match = wk
 			break
 		}
 	}
 	if match == nil {
-		return nil, fmt.Errorf("no wrapped key found for agent=%q key_id=%q", recipientAgentID, recipientBundle.KeyID)
+		return nil, fmt.Errorf("no wrapped key found for id=%q key_id=%q", recipientID, recipientBundle.KeyID)
 	}
 	kem, err := hpkeKEMForAlg(match.Algorithm)
 	if err != nil {
@@ -715,7 +715,7 @@ func unwrapCEK(env *Envelope, recipientAgentID string, recipientBundle *KeyBundl
 	if err != nil {
 		return nil, fmt.Errorf("invalid wrapped_cek base64: %w", err)
 	}
-	info := cekWrapInfo(match.RecipientAgentID, match.RecipientKeyID)
+	info := cekWrapInfo(match.RecipientID, match.RecipientKeyID)
 	cek, err := hpke.Open(privKey, hpke.HKDFSHA256(), hpke.AES256GCM(), info, sealedCEK)
 	if err != nil {
 		return nil, fmt.Errorf("HPKE open CEK failed: %w", err)
@@ -732,7 +732,7 @@ func EnvelopeSigningDigest(env *Envelope, meta SigningMetadata) []byte {
 	h := sha256.New()
 	writeLP(h, []byte(sigContextPrefix))
 	writeLP(h, []byte(meta.ConversationID))
-	writeLP(h, []byte(meta.SenderAgentID))
+	writeLP(h, []byte(meta.SenderID))
 	writeLP(h, []byte(env.Version))
 	writeLP(h, []byte(env.Cipher))
 	writeLP(h, []byte(env.Nonce))
@@ -745,7 +745,7 @@ func EnvelopeSigningDigest(env *Envelope, meta SigningMetadata) []byte {
 	binary.BigEndian.PutUint32(countBuf[:], uint32(len(env.WrappedKeys)))
 	h.Write(countBuf[:])
 	for _, wk := range env.WrappedKeys {
-		writeLP(h, []byte(wk.RecipientAgentID))
+		writeLP(h, []byte(wk.RecipientID))
 		writeLP(h, []byte(wk.RecipientKeyID))
 		writeLP(h, []byte(wk.Algorithm))
 		writeLP(h, []byte(wk.WrappedCEK))
