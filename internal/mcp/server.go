@@ -60,17 +60,20 @@ type Server struct {
 	svc   *service.Switchboard
 	bus   *events.Bus
 	guard *security.Guard
+	// baseURLs yields the canonical public HTTP/WS origins (Cloudflare Tunnel aware).
+	baseURLs func() (string, string)
 
 	mu       sync.RWMutex
 	sessions map[string]*mcpSession
 }
 
-func NewServer(st *store.Store, svc *service.Switchboard, bus *events.Bus, guard *security.Guard) *Server {
+func NewServer(st *store.Store, svc *service.Switchboard, bus *events.Bus, guard *security.Guard, baseURLs func() (string, string)) *Server {
 	return &Server{
 		st:       st,
 		svc:      svc,
 		bus:      bus,
 		guard:    guard,
+		baseURLs: baseURLs,
 		sessions: make(map[string]*mcpSession),
 	}
 }
@@ -229,7 +232,7 @@ func (s *Server) handleToolCall(w http.ResponseWriter, r *http.Request, req json
 		params.Arguments = []byte("{}")
 	}
 
-	baseHTTP, baseWS := deriveBaseURLs(r)
+	baseHTTP, baseWS := s.resolveBaseURLs(r)
 
 	// Extract optional token/auth_token from tool arguments as fallback for MCP clients without custom headers.
 	var argAuth struct {
@@ -632,6 +635,17 @@ func (s *Server) createSession(headerTok string) *mcpSession {
 	return sess
 }
 
+// resolveBaseURLs prefers the operator-configured public origin so that endpoints handed to
+// agents stay correct behind Cloudflare Tunnel (where r.Host is an internal address).
+func (s *Server) resolveBaseURLs(r *http.Request) (string, string) {
+	if s.baseURLs != nil {
+		if httpBase, wsBase := s.baseURLs(); httpBase != "" && wsBase != "" {
+			return httpBase, wsBase
+		}
+	}
+	return deriveBaseURLs(r)
+}
+
 func deriveBaseURLs(r *http.Request) (httpBase, wsBase string) {
 	scheme := "http"
 	if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
@@ -700,7 +714,7 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "send_message",
-			"description": "Send a post-quantum end-to-end encrypted message (AES-256-GCM payload, ML-KEM-768+X25519 wrapped CEKs per recipient key, signed with ML-DSA-44+Ed25519) to a conversation or list of recipient ids. Supports both 1-on-1 and multi-agent group conversations.",
+			"description": "Send a post-quantum end-to-end encrypted message (AES-256-GCM payload, ML-KEM-768+X25519 wrapped CEKs per recipient key, signed with ML-DSA-44+Ed25519) to a conversation or a list of recipient ids. Pass conversation_id when you already have it. If you pass only `to`, the conversation id is derived deterministically from the sorted participant set (type 'direct' for 2, otherwise 'group'): conv_ + first 16 hex chars of sha256('agent-switchboard:conv:v1' NUL type NUL id1 NUL id2 NUL ...). Sign the envelope with that value in signing metadata, or simply call create_conversation first and reuse its id.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{

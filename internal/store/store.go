@@ -1,9 +1,6 @@
 package store
 
 import (
-	"crypto/rand"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,28 +17,42 @@ import (
 )
 
 const (
-	maxAuditEvents              = 500
-	stateFileName               = "state.json"
-	blobsDirName                = "blobs"
-	DefaultMaxConversationBytes = 256 * 1024 * 1024 // 256 MiB per conversation
-	MaxAttachmentBytes          = 64 * 1024 * 1024  // 64 MiB per single encrypted attachment
-	DefaultHistoryLimit         = 10
-	MaxHistoryLimit             = 50
+	maxAuditEvents = 500
+	stateFileName  = "state.json"
+	logDirName     = "messages"
+	blobsDirName   = "blobs"
+	stateSchema    = 3
+
+	// DefaultMaxConversationBytes is the per-conversation storage ceiling (256 MiB).
+	DefaultMaxConversationBytes = 256 * 1024 * 1024
+	// MaxAttachmentBytes caps a single encrypted binary attachment.
+	MaxAttachmentBytes = 64 * 1024 * 1024
+	// DefaultHistoryLimit is the default page size for history queries.
+	DefaultHistoryLimit = 10
+	// MaxHistoryLimit hard-caps history page size to keep agent context bounded.
+	MaxHistoryLimit = 50
 )
 
 var (
 	ErrNotFound          = errors.New("not found")
 	ErrAlreadyExists     = errors.New("already exists")
 	ErrInvalidToken      = errors.New("invalid or expired token")
-	ErrTokenAlreadyBound = errors.New("token already registered and bound to an account")
+	ErrTokenAlreadyBound = errors.New("token already bound to an account")
 	ErrIDImmutable       = errors.New("id cannot be changed after registration")
 	ErrForbidden         = errors.New("forbidden")
 	ErrInvalidArgument   = errors.New("invalid argument")
 	ErrSignatureInvalid  = errors.New("signature verification failed")
 
+	// validIDRe enforces the lowercase slug identity format used everywhere.
 	validIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{1,62}$`)
+	// validAttachmentIDRe accepts opaque attachment identifiers.
+	validAttachmentIDRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{1,95}$`)
 )
 
+func validAttachmentID(id string) bool { return validAttachmentIDRe.MatchString(id) }
+
+// persistedState is the small metadata document. Message bodies are NOT stored here any more:
+// they live in append-only per-conversation logs under data/messages/<conversation_id>.jsonl.
 type persistedState struct {
 	SchemaVersion      int                                 `json:"schema_version"`
 	NextSeq            int64                               `json:"next_seq"`
@@ -51,51 +62,57 @@ type persistedState struct {
 	RegistrationTokens map[string]*model.RegistrationToken `json:"registration_tokens"`
 	Agents             map[string]*model.Agent             `json:"agents"`
 	Conversations      map[string]*model.Conversation      `json:"conversations"`
-	Messages           []*model.Message                    `json:"messages"`
 	Attachments        map[string]*model.AttachmentRecord  `json:"attachments"`
 	IPBans             map[string]*model.IPBan             `json:"ip_bans"`
 	AuditEvents        []model.AuditEvent                  `json:"audit_events"`
+
+	// LegacyMessages only exists so schema <= 2 files can be migrated in place on first open.
+	LegacyMessages []*model.Message `json:"messages,omitempty"`
 }
 
-// Store provides thread-safe, durable persistence for all switchboard state.
+// Store is the thread-safe persistence layer.
 type Store struct {
 	mu                   sync.RWMutex
 	dataDir              string
+	logDir               string
 	blobsDir             string
 	statePath            string
 	maxConversationBytes int64
 	state                persistedState
-	agentByToken         map[string]string         // token_hash -> agent_id
-	regByToken           map[string]string         // token_hash -> token_id
-	msgByClient          map[string]*model.Message // sender:client_msg_id -> msg
-	onBanChange          func()
-	onCfgChange          func(model.SecurityConfig)
+
+	agentByToken map[string]string // token hash -> id
+	regByToken   map[string]string // token hash -> token_id
+	logs         map[string]*convLog
+	msgLoc       map[string]msgLoc // sender|client_message_id -> location
+
+	onBanChange func()
+	onCfgChange func(model.SecurityConfig)
 }
 
-// Open loads existing state from dataDir/state.json or initializes a fresh store.
+// Open loads or initialises the store rooted at dataDir.
 func Open(dataDir string) (*Store, error) {
-	if err := os.MkdirAll(dataDir, 0o700); err != nil {
-		return nil, fmt.Errorf("create data dir: %w", err)
+	for _, d := range []string{dataDir, filepath.Join(dataDir, logDirName), filepath.Join(dataDir, blobsDirName)} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			return nil, fmt.Errorf("create %s: %w", d, err)
+		}
 	}
-	blobsDir := filepath.Join(dataDir, blobsDirName)
-	if err := os.MkdirAll(blobsDir, 0o700); err != nil {
-		return nil, fmt.Errorf("create blobs dir: %w", err)
-	}
+
 	s := &Store{
 		dataDir:              dataDir,
-		blobsDir:             blobsDir,
+		logDir:               filepath.Join(dataDir, logDirName),
+		blobsDir:             filepath.Join(dataDir, blobsDirName),
 		statePath:            filepath.Join(dataDir, stateFileName),
 		maxConversationBytes: DefaultMaxConversationBytes,
 		agentByToken:         make(map[string]string),
 		regByToken:           make(map[string]string),
-		msgByClient:          make(map[string]*model.Message),
+		logs:                 make(map[string]*convLog),
+		msgLoc:               make(map[string]msgLoc),
 		state: persistedState{
-			SchemaVersion:      2,
+			SchemaVersion:      stateSchema,
 			SecurityConfig:     model.DefaultSecurityConfig(),
 			RegistrationTokens: make(map[string]*model.RegistrationToken),
 			Agents:             make(map[string]*model.Agent),
 			Conversations:      make(map[string]*model.Conversation),
-			Messages:           []*model.Message{},
 			Attachments:        make(map[string]*model.AttachmentRecord),
 			IPBans:             make(map[string]*model.IPBan),
 			AuditEvents:        []model.AuditEvent{},
@@ -103,19 +120,36 @@ func Open(dataDir string) (*Store, error) {
 	}
 
 	raw, err := os.ReadFile(s.statePath)
-	if err != nil {
-		if !os.IsNotExist(err) {
-			return nil, fmt.Errorf("read state: %w", err)
+	switch {
+	case err == nil:
+		if err := json.Unmarshal(raw, &s.state); err != nil {
+			return nil, fmt.Errorf("parse %s: %w", stateFileName, err)
 		}
-		if err := s.saveLocked(); err != nil {
-			return nil, err
-		}
-		return s, nil
+	case !os.IsNotExist(err):
+		return nil, fmt.Errorf("read state: %w", err)
 	}
 
-	if err := json.Unmarshal(raw, &s.state); err != nil {
-		return nil, fmt.Errorf("parse state.json: %w", err)
+	s.normaliseLocked()
+
+	if len(s.state.LegacyMessages) > 0 {
+		if err := s.migrateLegacyMessagesLocked(); err != nil {
+			return nil, fmt.Errorf("migrate legacy messages: %w", err)
+		}
+		// Migration wrote the logs; drop the partial in-memory index so the scan below
+		// rebuilds it exactly once (otherwise entries would be counted twice).
+		s.logs = make(map[string]*convLog)
+		s.msgLoc = make(map[string]msgLoc)
 	}
+	if err := s.loadLogsLocked(); err != nil {
+		return nil, fmt.Errorf("load message logs: %w", err)
+	}
+	if err := s.saveLocked(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Store) normaliseLocked() {
 	if s.state.RegistrationTokens == nil {
 		s.state.RegistrationTokens = make(map[string]*model.RegistrationToken)
 	}
@@ -131,10 +165,8 @@ func Open(dataDir string) (*Store, error) {
 	if s.state.IPBans == nil {
 		s.state.IPBans = make(map[string]*model.IPBan)
 	}
-	for _, c := range s.state.Conversations {
-		if c.MaxStorageBytes <= 0 {
-			c.MaxStorageBytes = s.maxConversationBytes
-		}
+	if s.state.AuditEvents == nil {
+		s.state.AuditEvents = []model.AuditEvent{}
 	}
 	if s.state.SecurityConfig.RequestsPerSecond <= 0 {
 		s.state.SecurityConfig = model.DefaultSecurityConfig()
@@ -142,11 +174,72 @@ func Open(dataDir string) (*Store, error) {
 	if s.state.SecurityConfig.MCPAuthMode == "" {
 		s.state.SecurityConfig.MCPAuthMode = "token_in_header_or_tool"
 	}
-	s.rebuildIndexesLocked()
-	return s, nil
+	if s.state.NextSeq < 0 {
+		s.state.NextSeq = 0
+	}
+	s.state.SchemaVersion = stateSchema
+
+	for _, c := range s.state.Conversations {
+		if c.MaxStorageBytes <= 0 {
+			c.MaxStorageBytes = s.maxConversationBytes
+		}
+		if c.ReadCursors == nil {
+			c.ReadCursors = map[string]int64{}
+		}
+	}
+	for _, ag := range s.state.Agents {
+		if ag.TokenHash != "" {
+			s.agentByToken[ag.TokenHash] = ag.ID
+		}
+	}
+	for id, tok := range s.state.RegistrationTokens {
+		if tok.TokenHash != "" {
+			s.regByToken[tok.TokenHash] = id
+		}
+	}
 }
 
-// SetMaxConversationBytes overrides the per-conversation storage quota (defaults to 256 MiB).
+// SetSecurityCallbacks wires change notifications used by the rate-limit guard.
+func (s *Store) SetSecurityCallbacks(onBanChange func(), onCfgChange func(model.SecurityConfig)) {
+	s.mu.Lock()
+	s.onBanChange = onBanChange
+	s.onCfgChange = onCfgChange
+	s.mu.Unlock()
+}
+
+func (s *Store) saveLocked() error {
+	s.state.LegacyMessages = nil
+	data, err := json.Marshal(&s.state)
+	if err != nil {
+		return fmt.Errorf("marshal state: %w", err)
+	}
+	return atomicWriteFile(s.statePath, data)
+}
+
+func atomicWriteFile(path string, data []byte) error {
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+// SetMaxConversationBytes changes the per-conversation ceiling for existing and future conversations.
 func (s *Store) SetMaxConversationBytes(limit int64) {
 	if limit <= 0 {
 		return
@@ -159,80 +252,7 @@ func (s *Store) SetMaxConversationBytes(limit int64) {
 	s.mu.Unlock()
 }
 
-// SetSecurityCallbacks registers hooks invoked whenever IP bans or SecurityConfig change.
-func (s *Store) SetSecurityCallbacks(onBanChange func(), onCfgChange func(model.SecurityConfig)) {
-	s.mu.Lock()
-	s.onBanChange = onBanChange
-	s.onCfgChange = onCfgChange
-	s.mu.Unlock()
-}
-
-func (s *Store) rebuildIndexesLocked() {
-	s.agentByToken = make(map[string]string, len(s.state.Agents))
-	for id, ag := range s.state.Agents {
-		if ag.TokenHash != "" {
-			s.agentByToken[ag.TokenHash] = id
-		}
-	}
-	s.regByToken = make(map[string]string, len(s.state.RegistrationTokens))
-	for id, tok := range s.state.RegistrationTokens {
-		if tok.TokenHash != "" {
-			s.regByToken[tok.TokenHash] = id
-		}
-	}
-	s.msgByClient = make(map[string]*model.Message)
-	for _, m := range s.state.Messages {
-		if m.ClientMessageID != "" {
-			s.msgByClient[m.SenderID+":"+m.ClientMessageID] = m
-		}
-	}
-}
-
-func (s *Store) saveLocked() error {
-	data, err := json.MarshalIndent(&s.state, "", "  ")
-	if err != nil {
-		return fmt.Errorf("marshal state: %w", err)
-	}
-	tmpPath := s.statePath + ".tmp"
-	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return fmt.Errorf("open temp state: %w", err)
-	}
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		return fmt.Errorf("write temp state: %w", err)
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return fmt.Errorf("sync temp state: %w", err)
-	}
-	if err := f.Close(); err != nil {
-		return fmt.Errorf("close temp state: %w", err)
-	}
-	if err := os.Rename(tmpPath, s.statePath); err != nil {
-		return fmt.Errorf("rename temp state: %w", err)
-	}
-	return nil
-}
-
-// HashToken returns SHA-256 hex digest of a secret token.
-func HashToken(raw string) string {
-	sum := sha256.Sum256([]byte(raw))
-	return hex.EncodeToString(sum[:])
-}
-
-// RandomToken creates a prefixed cryptographically random URL-safe hex token.
-func RandomToken(prefix string, numBytes int) string {
-	b := make([]byte, numBytes)
-	_, _ = rand.Read(b)
-	return prefix + hex.EncodeToString(b)
-}
-
-func randomID(prefix string) string {
-	return RandomToken(prefix, 8)
-}
-
-// --- Admin Credentials ---
+// --- Admin credentials ---
 
 func (s *Store) GetAdminPasswordHash() (hash, salt string) {
 	s.mu.RLock()
@@ -248,7 +268,7 @@ func (s *Store) SetAdminPasswordHash(hash, salt string) error {
 	return s.saveLocked()
 }
 
-// --- Security Config & IP Blacklist ---
+// --- Security config & IP blacklist ---
 
 func (s *Store) GetSecurityConfig() model.SecurityConfig {
 	s.mu.RLock()
@@ -297,9 +317,7 @@ func (s *Store) ListIPBans() []model.IPBan {
 	for _, b := range s.state.IPBans {
 		out = append(out, *b)
 	}
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].CreatedAt.After(out[j].CreatedAt)
-	})
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
 	return out
 }
 
@@ -398,7 +416,7 @@ func (s *Store) IncrementBanHit(banID string) {
 	s.mu.Unlock()
 }
 
-// --- Audit Events ---
+// --- Audit log ---
 
 func (s *Store) RecordAudit(evType, clientIP, actor, detail string) {
 	s.mu.Lock()
@@ -407,17 +425,16 @@ func (s *Store) RecordAudit(evType, clientIP, actor, detail string) {
 }
 
 func (s *Store) appendAuditLocked(evType, clientIP, actor, detail string) {
-	ev := model.AuditEvent{
+	s.state.AuditEvents = append(s.state.AuditEvents, model.AuditEvent{
 		ID:        randomID("evt_"),
 		Timestamp: time.Now().UTC(),
 		Type:      evType,
 		ClientIP:  clientIP,
 		Actor:     actor,
 		Detail:    detail,
-	}
-	s.state.AuditEvents = append(s.state.AuditEvents, ev)
-	if len(s.state.AuditEvents) > maxAuditEvents {
-		s.state.AuditEvents = s.state.AuditEvents[len(s.state.AuditEvents)-maxAuditEvents:]
+	})
+	if n := len(s.state.AuditEvents); n > maxAuditEvents {
+		s.state.AuditEvents = append([]model.AuditEvent(nil), s.state.AuditEvents[n-maxAuditEvents:]...)
 	}
 }
 
@@ -435,1520 +452,26 @@ func (s *Store) ListAuditEvents(limit int) []model.AuditEvent {
 	return out
 }
 
-// --- Registration Tokens ---
+// --- shared helpers ---
 
-func (s *Store) CreateRegistrationToken(label, suggestedID string, ttlSeconds int) (*model.RegistrationTokenView, string, error) {
-	label = strings.TrimSpace(label)
-	if label == "" {
-		label = "Agent Auth Token"
-	}
-	suggestedID = strings.TrimSpace(suggestedID)
-	if suggestedID != "" && !validIDRe.MatchString(suggestedID) {
-		return nil, "", fmt.Errorf("%w: suggested_id must be a lowercase slug matching ^[a-z0-9][a-z0-9._-]{1,62}$", ErrInvalidArgument)
-	}
-
-	rawToken := RandomToken("sb_tok_", 28)
-	tokHash := HashToken(rawToken)
-	now := time.Now().UTC()
-	var exp *time.Time
-	if ttlSeconds > 0 {
-		t := now.Add(time.Duration(ttlSeconds) * time.Second)
-		exp = &t
-	}
-
-	tok := &model.RegistrationToken{
-		ID:          randomID("tok_"),
-		Label:       label,
-		SuggestedID: suggestedID,
-		TokenHash:   tokHash,
-		TokenPrefix: rawToken[:15] + "...",
-		ExpiresAt:   exp,
-		CreatedAt:   now,
-	}
-
-	s.mu.Lock()
-	s.state.RegistrationTokens[tok.ID] = tok
-	s.regByToken[tokHash] = tok.ID
-	s.appendAuditLocked("reg_token_created", "", "admin", fmt.Sprintf("Created auth token %s (%s)", tok.ID, label))
-	err := s.saveLocked()
-	s.mu.Unlock()
-	if err != nil {
-		return nil, "", err
-	}
-	view := regTokenToView(tok, now)
-	return &view, rawToken, nil
+// HashToken returns the SHA-256 hex digest of a secret token.
+func HashToken(raw string) string {
+	sum := sha256Sum([]byte(raw))
+	return hexEncode(sum)
 }
 
-func (s *Store) ListRegistrationTokens() []model.RegistrationTokenView {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	now := time.Now().UTC()
-	out := make([]model.RegistrationTokenView, 0, len(s.state.RegistrationTokens))
-	for _, t := range s.state.RegistrationTokens {
-		out = append(out, regTokenToView(t, now))
-	}
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].CreatedAt.After(out[j].CreatedAt)
-	})
-	return out
+// RandomToken returns a prefixed cryptographically random hex token.
+func RandomToken(prefix string, numBytes int) string {
+	b := make([]byte, numBytes)
+	_, _ = randRead(b)
+	return prefix + hexEncode(b)
 }
 
-func (s *Store) RevokeRegistrationToken(id string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	tok, ok := s.state.RegistrationTokens[id]
-	if !ok {
-		return ErrNotFound
-	}
-	tok.Revoked = true
-	// If this token was bound to an agent, immediately revoke its active auth mapping as well.
-	if tok.BoundID != "" {
-		if ag, exists := s.state.Agents[tok.BoundID]; exists && ag.TokenHash == tok.TokenHash {
-			delete(s.agentByToken, ag.TokenHash)
-			ag.TokenHash = ""
-			ag.TokenPrefix = "(revoked)"
-		}
-	}
-	s.appendAuditLocked("reg_token_revoked", "", "admin", "Revoked token "+id)
-	return s.saveLocked()
-}
-
-func (s *Store) DeleteRegistrationToken(id string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	tok, ok := s.state.RegistrationTokens[id]
-	if !ok {
-		return ErrNotFound
-	}
-	if tok.BoundID != "" {
-		if ag, exists := s.state.Agents[tok.BoundID]; exists && ag.TokenHash == tok.TokenHash {
-			delete(s.agentByToken, ag.TokenHash)
-			ag.TokenHash = ""
-			ag.TokenPrefix = "(revoked)"
-		}
-	}
-	delete(s.regByToken, tok.TokenHash)
-	delete(s.state.RegistrationTokens, id)
-	return s.saveLocked()
-}
-
-// ValidateRegistrationToken checks if rawToken is a currently valid registration token.
-func (s *Store) ValidateRegistrationToken(rawToken string) (*model.RegistrationToken, error) {
-	if rawToken == "" {
-		return nil, ErrInvalidToken
-	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	id, ok := s.regByToken[HashToken(rawToken)]
-	if !ok {
-		return nil, ErrInvalidToken
-	}
-	tok := s.state.RegistrationTokens[id]
-	if tok == nil || tok.Status(time.Now().UTC()) != "active" {
-		return nil, ErrInvalidToken
-	}
-	cp := *tok
-	return &cp, nil
-}
-
-func regTokenToView(t *model.RegistrationToken, now time.Time) model.RegistrationTokenView {
-	return model.RegistrationTokenView{
-		ID:          t.ID,
-		Label:       t.Label,
-		SuggestedID: t.SuggestedID,
-		TokenPrefix: t.TokenPrefix,
-		Status:      t.Status(now),
-		BoundID:     t.BoundID,
-		BoundAt:     t.BoundAt,
-		ExpiresAt:   t.ExpiresAt,
-		Revoked:     t.Revoked,
-		CreatedAt:   t.CreatedAt,
-	}
-}
-
-// --- Agents & Multi-Public-Key Management ---
-
-// RegisterAgentInput contains the parameters supplied by an agent during registration.
-// First call: supply token + id (lowercase slug) + public_key(s) to create & bind the account.
-// Subsequent calls with the bound token: omit id and supply additional public_key(s) to append keys.
-type RegisterAgentInput struct {
-	Token        string
-	ID           string
-	Description  string
-	Capabilities []string
-	PublicKeys   []pqc.PublicKeyBundle
-}
-
-// RegisterAgentResult reports whether a new agent was registered or additional public keys
-// were appended to an already-bound agent account.
-type RegisterAgentResult struct {
-	Agent      *model.Agent
-	AddedKeys  []model.PublicKeyRecord
-	IsNewAgent bool
-}
-
-// RegisterAgent validates every agent-generated hybrid PQC public key and either:
-//  1. Registers a new agent account (first use of token) and permanently binds the token & lowercase slug id; OR
-//  2. Appends new public key(s) to the already-bound agent account (subsequent calls; id is immutable and should be omitted).
-func (s *Store) RegisterAgent(in RegisterAgentInput) (*RegisterAgentResult, error) {
-	if in.Token == "" {
-		return nil, fmt.Errorf("%w: token is required", ErrInvalidToken)
-	}
-	if len(in.PublicKeys) == 0 {
-		return nil, fmt.Errorf("%w: at least one post-quantum public key bundle is required", ErrInvalidArgument)
-	}
-
-	now := time.Now().UTC()
-	validatedKeys := make([]model.PublicKeyRecord, 0, len(in.PublicKeys))
-	seenKeyID := make(map[string]struct{}, len(in.PublicKeys))
-	for i := range in.PublicKeys {
-		kb := in.PublicKeys[i]
-		keyID, err := pqc.ValidatePublicKeyBundle(&kb)
-		if err != nil {
-			return nil, fmt.Errorf("%w: public_keys[%d]: %v", ErrInvalidArgument, i, err)
-		}
-		if _, dup := seenKeyID[keyID]; dup {
-			continue
-		}
-		seenKeyID[keyID] = struct{}{}
-		validatedKeys = append(validatedKeys, model.PublicKeyRecord{
-			KeyID:               keyID,
-			Label:               kb.Label,
-			EncryptionAlgorithm: kb.EncryptionAlgorithm,
-			EncryptionPublicKey: kb.EncryptionPublicKey,
-			SigningAlgorithm:    kb.SigningAlgorithm,
-			SigningPublicKey:    kb.SigningPublicKey,
-			CreatedAt:           now,
-		})
-	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	tokHash := HashToken(in.Token)
-	regID, ok := s.regByToken[tokHash]
-	if !ok {
-		return nil, ErrInvalidToken
-	}
-	regTok := s.state.RegistrationTokens[regID]
-	if regTok == nil || regTok.Revoked {
-		return nil, ErrInvalidToken
-	}
-
-	// Case A: Token is already bound to an account -> allow appending new public keys, but id is immutable!
-	if regTok.BoundID != "" {
-		ag, exists := s.state.Agents[regTok.BoundID]
-		if !exists || ag.Disabled {
-			return nil, fmt.Errorf("%w: bound account %q is unavailable", ErrForbidden, regTok.BoundID)
-		}
-		if reqID := strings.TrimSpace(in.ID); reqID != "" && reqID != ag.ID {
-			return nil, fmt.Errorf("%w: account id is locked to %q (omit id when adding additional public keys)",
-				ErrIDImmutable, ag.ID)
-		}
-
-		activeExisting := make(map[string]struct{}, len(ag.PublicKeys))
-		for _, k := range ag.PublicKeys {
-			if k.IsActive() {
-				activeExisting[k.KeyID] = struct{}{}
-			}
-		}
-		added := make([]model.PublicKeyRecord, 0, len(validatedKeys))
-		for _, k := range validatedKeys {
-			if _, dup := activeExisting[k.KeyID]; dup {
-				continue
-			}
-			ag.PublicKeys = append(ag.PublicKeys, k)
-			added = append(added, k)
-		}
-		ag.UpdatedAt = now
-		ag.LastSeenAt = &now
-		if len(added) > 0 {
-			s.appendAuditLocked("agent_keys_added", "", ag.ID,
-				fmt.Sprintf("Appended %d PQC public key(s) to %q via register", len(added), ag.ID))
-			if err := s.saveLocked(); err != nil {
-				return nil, err
-			}
-		}
-		return &RegisterAgentResult{
-			Agent:      cloneAgent(ag),
-			AddedKeys:  added,
-			IsNewAgent: false,
-		}, nil
-	}
-
-	// Case B: First-time registration -> validate expiry, strict lowercase slug id, create account, and bind token permanently.
-	if regTok.ExpiresAt != nil && now.After(*regTok.ExpiresAt) {
-		return nil, fmt.Errorf("%w: registration token expired", ErrInvalidToken)
-	}
-
-	id := strings.TrimSpace(in.ID)
-	if id == "" {
-		id = regTok.SuggestedID
-	}
-	if id == "" {
-		return nil, fmt.Errorf("%w: id is required for initial registration", ErrInvalidArgument)
-	}
-	if !validIDRe.MatchString(id) {
-		return nil, fmt.Errorf("%w: id %q must be a lowercase slug matching ^[a-z0-9][a-z0-9._-]{1,62}$ (e.g. chatgpt-dots, meta-muse)", ErrInvalidArgument, id)
-	}
-	if _, exists := s.state.Agents[id]; exists {
-		return nil, fmt.Errorf("%w: id %q is already registered", ErrAlreadyExists, id)
-	}
-
-	caps := in.Capabilities
-	if len(caps) == 0 {
-		caps = []string{"mcp", "poll", "wss"}
-	}
-
-	ag := &model.Agent{
-		ID:            id,
-		Description:   strings.TrimSpace(in.Description),
-		Capabilities:  caps,
-		PublicKeys:    validatedKeys,
-		TokenHash:     tokHash,
-		TokenPrefix:   regTok.TokenPrefix,
-		CreatedAt:     now,
-		UpdatedAt:     now,
-		LastSeenAt:    &now,
-		RegisteredVia: regTok.ID,
-	}
-
-	s.state.Agents[id] = ag
-	s.agentByToken[tokHash] = id
-	regTok.BoundID = id
-	regTok.BoundAt = &now
-
-	s.appendAuditLocked("agent_registered", "", id, fmt.Sprintf("Registered %q with %d PQC key(s); token %s permanently bound", id, len(validatedKeys), regTok.ID))
-	if err := s.saveLocked(); err != nil {
-		return nil, err
-	}
-
-	return &RegisterAgentResult{
-		Agent:      cloneAgent(ag),
-		AddedKeys:  validatedKeys,
-		IsNewAgent: true,
-	}, nil
-}
-
-// AuthenticateAgent resolves an agent_token to an active Agent.
-func (s *Store) AuthenticateAgent(rawToken string) (*model.Agent, error) {
-	if rawToken == "" {
-		return nil, ErrInvalidToken
-	}
-	h := HashToken(rawToken)
-	s.mu.RLock()
-	agentID, ok := s.agentByToken[h]
-	if !ok {
-		s.mu.RUnlock()
-		return nil, ErrInvalidToken
-	}
-	ag := s.state.Agents[agentID]
-	if ag == nil || ag.Disabled {
-		s.mu.RUnlock()
-		return nil, ErrInvalidToken
-	}
-	cp := cloneAgent(ag)
-	s.mu.RUnlock()
-	return cp, nil
-}
-
-func (s *Store) TouchAgentSeen(agentID string) {
-	now := time.Now().UTC()
-	s.mu.Lock()
-	if ag, ok := s.state.Agents[agentID]; ok {
-		ag.LastSeenAt = &now
-	}
-	s.mu.Unlock()
-}
-
-func (s *Store) GetAgent(agentID string) (*model.Agent, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	ag, ok := s.state.Agents[agentID]
-	if !ok {
-		return nil, ErrNotFound
-	}
-	return cloneAgent(ag), nil
-}
-
-func (s *Store) ListAgents() []*model.Agent {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	out := make([]*model.Agent, 0, len(s.state.Agents))
-	for _, ag := range s.state.Agents {
-		out = append(out, cloneAgent(ag))
-	}
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].CreatedAt.Before(out[j].CreatedAt)
-	})
-	return out
-}
-
-func (s *Store) AddAgentKey(agentID string, kb pqc.PublicKeyBundle) (*model.PublicKeyRecord, error) {
-	keyID, err := pqc.ValidatePublicKeyBundle(&kb)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
-	}
-	now := time.Now().UTC()
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	ag, ok := s.state.Agents[agentID]
-	if !ok {
-		return nil, ErrNotFound
-	}
-	for _, existing := range ag.PublicKeys {
-		if existing.KeyID == keyID && existing.IsActive() {
-			return nil, fmt.Errorf("%w: key %q already active", ErrAlreadyExists, keyID)
-		}
-	}
-	rec := model.PublicKeyRecord{
-		KeyID:               keyID,
-		Label:               kb.Label,
-		EncryptionAlgorithm: kb.EncryptionAlgorithm,
-		EncryptionPublicKey: kb.EncryptionPublicKey,
-		SigningAlgorithm:    kb.SigningAlgorithm,
-		SigningPublicKey:    kb.SigningPublicKey,
-		CreatedAt:           now,
-	}
-	ag.PublicKeys = append(ag.PublicKeys, rec)
-	ag.UpdatedAt = now
-	s.appendAuditLocked("agent_key_added", "", agentID, "Added PQC public key "+keyID)
-	if err := s.saveLocked(); err != nil {
-		return nil, err
-	}
-	return &rec, nil
-}
-
-func (s *Store) RevokeAgentKey(agentID, keyID string) error {
-	now := time.Now().UTC()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	ag, ok := s.state.Agents[agentID]
-	if !ok {
-		return ErrNotFound
-	}
-	found := false
-	for i := range ag.PublicKeys {
-		if ag.PublicKeys[i].KeyID == keyID {
-			if ag.PublicKeys[i].RevokedAt == nil {
-				ag.PublicKeys[i].RevokedAt = &now
-			}
-			found = true
-			break
-		}
-	}
-	if !found {
-		return ErrNotFound
-	}
-	ag.UpdatedAt = now
-	s.appendAuditLocked("agent_key_revoked", "", agentID, "Revoked PQC public key "+keyID)
-	return s.saveLocked()
-}
-
-func (s *Store) SetAgentDisabled(agentID string, disabled bool) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	ag, ok := s.state.Agents[agentID]
-	if !ok {
-		return ErrNotFound
-	}
-	ag.Disabled = disabled
-	ag.UpdatedAt = time.Now().UTC()
-	action := "enabled"
-	if disabled {
-		action = "disabled"
-	}
-	s.appendAuditLocked("agent_"+action, "", "admin", fmt.Sprintf("Agent %s %s", agentID, action))
-	return s.saveLocked()
-}
-
-func (s *Store) RotateAgentToken(id string) (string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	ag, ok := s.state.Agents[id]
-	if !ok {
-		return "", ErrNotFound
-	}
-	if ag.TokenHash != "" {
-		delete(s.agentByToken, ag.TokenHash)
-		if oldRegID, exists := s.regByToken[ag.TokenHash]; exists {
-			if oldTok, ok := s.state.RegistrationTokens[oldRegID]; ok {
-				oldTok.Revoked = true
-			}
-		}
-	}
-	raw := RandomToken("sb_tok_", 28)
-	h := HashToken(raw)
-	now := time.Now().UTC()
-	ag.TokenHash = h
-	ag.TokenPrefix = raw[:15] + "..."
-	ag.UpdatedAt = now
-	s.agentByToken[h] = id
-
-	newTok := &model.RegistrationToken{
-		ID:          randomID("tok_"),
-		Label:       ag.ID + " (rotated)",
-		SuggestedID: ag.ID,
-		TokenHash:   h,
-		TokenPrefix: ag.TokenPrefix,
-		BoundID:     ag.ID,
-		BoundAt:     &now,
-		CreatedAt:   now,
-	}
-	s.state.RegistrationTokens[newTok.ID] = newTok
-	s.regByToken[h] = newTok.ID
-	ag.RegisteredVia = newTok.ID
-
-	s.appendAuditLocked("agent_token_rotated", "", "admin", "Rotated bound token for "+id)
-	if err := s.saveLocked(); err != nil {
-		return "", err
-	}
-	return raw, nil
-}
-
-func (s *Store) DeleteAgent(agentID string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	ag, ok := s.state.Agents[agentID]
-	if !ok {
-		return ErrNotFound
-	}
-	delete(s.agentByToken, ag.TokenHash)
-	delete(s.state.Agents, agentID)
-	s.appendAuditLocked("agent_deleted", "", "admin", "Deleted agent "+agentID)
-	return s.saveLocked()
-}
-
-// --- Conversations ---
-
-func (s *Store) CreateOrGetConversation(creatorAgentID, title, convType string, participantIDs []string) (*model.Conversation, bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	pSet := make(map[string]struct{}, len(participantIDs)+1)
-	if creatorAgentID != "" {
-		pSet[creatorAgentID] = struct{}{}
-	}
-	for _, id := range participantIDs {
-		id = strings.TrimSpace(id)
-		if id != "" {
-			pSet[id] = struct{}{}
-		}
-	}
-	if len(pSet) < 2 {
-		return nil, false, fmt.Errorf("%w: conversation requires at least 2 distinct participants", ErrInvalidArgument)
-	}
-
-	participants := make([]string, 0, len(pSet))
-	for id := range pSet {
-		if _, exists := s.state.Agents[id]; !exists {
-			return nil, false, fmt.Errorf("%w: participant agent %q not found", ErrNotFound, id)
-		}
-		participants = append(participants, id)
-	}
-	sort.Strings(participants)
-
-	if convType == "" {
-		if len(participants) == 2 {
-			convType = "direct"
-		} else {
-			convType = "group"
-		}
-	}
-	if convType != "direct" && convType != "group" {
-		return nil, false, fmt.Errorf("%w: type must be 'direct' or 'group'", ErrInvalidArgument)
-	}
-	if len(participants) > 2 {
-		convType = "group"
-	}
-
-	// For 1-on-1 direct chats, deduplicate so two agents share a single canonical DM room.
-	if convType == "direct" {
-		for _, c := range s.state.Conversations {
-			if c.Type == "direct" && equalStringSlices(c.Participants, participants) {
-				return cloneConversation(c), false, nil
-			}
-		}
-	}
-
-	now := time.Now().UTC()
-	if title == "" {
-		title = strings.Join(participants, " ↔ ")
-	}
-	conv := &model.Conversation{
-		ID:              randomID("conv_"),
-		Type:            convType,
-		Title:           title,
-		Participants:    participants,
-		ReadCursors:     make(map[string]int64, len(participants)),
-		MaxStorageBytes: s.maxConversationBytes,
-		CreatedAt:       now,
-		CreatedBy:       creatorAgentID,
-	}
-	s.state.Conversations[conv.ID] = conv
-	s.appendAuditLocked("conversation_created", "", creatorAgentID, fmt.Sprintf("Created %s conversation %s (%s)", convType, conv.ID, title))
-	if err := s.saveLocked(); err != nil {
-		return nil, false, err
-	}
-	return cloneConversation(conv), true, nil
-}
-
-func (s *Store) GetConversation(convID string) (*model.Conversation, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	c, ok := s.state.Conversations[convID]
-	if !ok {
-		return nil, ErrNotFound
-	}
-	return cloneConversation(c), nil
-}
-
-func (s *Store) ListConversationsForAgent(agentID string) []*model.Conversation {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	out := make([]*model.Conversation, 0)
-	for _, c := range s.state.Conversations {
-		if agentID == "" || containsString(c.Participants, agentID) {
-			out = append(out, cloneConversation(c))
-		}
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].LastMessageSeq != out[j].LastMessageSeq {
-			return out[i].LastMessageSeq > out[j].LastMessageSeq
-		}
-		return out[i].CreatedAt.After(out[j].CreatedAt)
-	})
-	return out
-}
-
-func (s *Store) UnreadCountForAgent(convID, agentID string) int {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.unreadCountLocked(convID, agentID)
-}
-
-func (s *Store) unreadCountLocked(convID, agentID string) int {
-	c, ok := s.state.Conversations[convID]
-	if !ok {
-		return 0
-	}
-	lastRead := c.ReadCursors[agentID]
-	count := 0
-	for _, m := range s.state.Messages {
-		if m.ConversationID == convID && m.Seq > lastRead && m.SenderID != agentID {
-			count++
-		}
-	}
-	return count
-}
-
-// --- Messages & Read Receipts ---
-
-type SendMessageInput struct {
-	SenderID        string
-	ConversationID  string
-	To              []string
-	Envelope        pqc.Envelope
-	AttachmentBlobs map[string][]byte // optional raw encrypted binary streams keyed by attachment_id
-	ReplyToID       string
-	ClientMessageID string
-	Metadata        map[string]string
-}
-
-// SendMessage validates participants, verifies the sender's hybrid ML-DSA+Ed25519 signature,
-// validates recipient wrapped key targets, persists the encrypted envelope, and returns it.
-func (s *Store) SendMessage(in SendMessageInput) (*model.Message, *model.Conversation, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	sender, ok := s.state.Agents[in.SenderID]
-	if !ok || sender.Disabled {
-		return nil, nil, ErrForbidden
-	}
-
-	// Idempotency check if client_message_id was provided.
-	if in.ClientMessageID != "" {
-		if existing, dup := s.msgByClient[in.SenderID+":"+in.ClientMessageID]; dup {
-			return cloneMessage(existing), cloneConversation(s.state.Conversations[existing.ConversationID]), nil
-		}
-	}
-
-	// Resolve or auto-create conversation.
-	var conv *model.Conversation
-	if in.ConversationID != "" {
-		c, exists := s.state.Conversations[in.ConversationID]
-		if !exists {
-			return nil, nil, fmt.Errorf("%w: conversation %q not found", ErrNotFound, in.ConversationID)
-		}
-		if !containsString(c.Participants, in.SenderID) {
-			return nil, nil, fmt.Errorf("%w: id %q is not a participant of %q", ErrForbidden, in.SenderID, c.ID)
-		}
-		conv = c
-	} else {
-		if len(in.To) == 0 {
-			return nil, nil, fmt.Errorf("%w: either conversation_id or to is required", ErrInvalidArgument)
-		}
-		pSet := map[string]struct{}{in.SenderID: {}}
-		for _, to := range in.To {
-			to = strings.TrimSpace(to)
-			if to == "" {
-				continue
-			}
-			if _, exists := s.state.Agents[to]; !exists {
-				return nil, nil, fmt.Errorf("%w: recipient id %q not found", ErrNotFound, to)
-			}
-			pSet[to] = struct{}{}
-		}
-		if len(pSet) < 2 {
-			return nil, nil, fmt.Errorf("%w: at least one other recipient id is required", ErrInvalidArgument)
-		}
-		participants := make([]string, 0, len(pSet))
-		for id := range pSet {
-			participants = append(participants, id)
-		}
-		sort.Strings(participants)
-		convType := "direct"
-		if len(participants) > 2 {
-			convType = "group"
-		}
-		for _, c := range s.state.Conversations {
-			if c.Type == convType && equalStringSlices(c.Participants, participants) {
-				conv = c
-				break
-			}
-		}
-		if conv == nil {
-			conv = &model.Conversation{
-				ID:              randomID("conv_"),
-				Type:            convType,
-				Title:           strings.Join(participants, " ↔ "),
-				Participants:    participants,
-				ReadCursors:     make(map[string]int64, len(participants)),
-				MaxStorageBytes: s.maxConversationBytes,
-				CreatedAt:       time.Now().UTC(),
-				CreatedBy:       in.SenderID,
-			}
-			s.state.Conversations[conv.ID] = conv
-		}
-	}
-
-	var signerPub *pqc.PublicKeyBundle
-	for _, k := range sender.PublicKeys {
-		if k.KeyID == in.Envelope.Signature.SignerKeyID && k.IsActive() {
-			b := k.ToBundle()
-			signerPub = &b
-			break
-		}
-	}
-	if signerPub == nil {
-		return nil, nil, fmt.Errorf("%w: signer_key_id %q is not an active key of %q",
-			ErrSignatureInvalid, in.Envelope.Signature.SignerKeyID, in.SenderID)
-	}
-
-	sigMeta := pqc.SigningMetadata{
-		ConversationID: conv.ID,
-		SenderID:       in.SenderID,
-	}
-	if err := pqc.VerifyEnvelopeSignature(&in.Envelope, signerPub, sigMeta); err != nil {
-		s.appendAuditLocked("signature_rejected", "", in.SenderID, err.Error())
-		return nil, nil, fmt.Errorf("%w: %v", ErrSignatureInvalid, err)
-	}
-
-	if len(in.Envelope.WrappedKeys) == 0 {
-		return nil, nil, fmt.Errorf("%w: envelope.wrapped_keys cannot be empty", ErrInvalidArgument)
-	}
-	for _, wk := range in.Envelope.WrappedKeys {
-		if !containsString(conv.Participants, wk.RecipientID) {
-			return nil, nil, fmt.Errorf("%w: wrapped_key recipient %q is not a participant in %q",
-				ErrInvalidArgument, wk.RecipientID, conv.ID)
-		}
-		targetAg := s.state.Agents[wk.RecipientID]
-		keyFound := false
-		for _, k := range targetAg.PublicKeys {
-			if k.KeyID == wk.RecipientKeyID && k.IsActive() {
-				keyFound = true
-				break
-			}
-		}
-		if !keyFound {
-			return nil, nil, fmt.Errorf("%w: wrapped_key %q is not an active key of %q",
-				ErrInvalidArgument, wk.RecipientKeyID, wk.RecipientID)
-		}
-	}
-
-	now := time.Now().UTC()
-	msgID := randomID("msg_")
-
-	var totalAttBytes int64
-	boundAttachments := make([]*model.AttachmentRecord, 0, len(in.Envelope.Attachments))
-	writtenBlobIDs := make([]string, 0)
-	cleanupWritten := func() {
-		for _, bid := range writtenBlobIDs {
-			_ = os.Remove(s.blobPath(bid))
-		}
-	}
-
-	for _, ref := range in.Envelope.Attachments {
-		if !validAttachmentID(ref.AttachmentID) {
-			cleanupWritten()
-			return nil, nil, fmt.Errorf("%w: invalid attachment_id %q", ErrInvalidArgument, ref.AttachmentID)
-		}
-		if rawBytes, hasInline := in.AttachmentBlobs[ref.AttachmentID]; hasInline {
-			if int64(len(rawBytes)) > MaxAttachmentBytes {
-				cleanupWritten()
-				return nil, nil, fmt.Errorf("%w: attachment %q exceeds max size %d bytes", ErrInvalidArgument, ref.AttachmentID, MaxAttachmentBytes)
-			}
-			sum := sha256.Sum256(rawBytes)
-			gotHash := hex.EncodeToString(sum[:])
-			if ref.CiphertextSHA256 != "" && gotHash != ref.CiphertextSHA256 {
-				cleanupWritten()
-				return nil, nil, fmt.Errorf("%w: attachment %q ciphertext_sha256 mismatch", ErrInvalidArgument, ref.AttachmentID)
-			}
-			if ref.SizeBytes > 0 && ref.SizeBytes != int64(len(rawBytes)) {
-				cleanupWritten()
-				return nil, nil, fmt.Errorf("%w: attachment %q size_bytes mismatch", ErrInvalidArgument, ref.AttachmentID)
-			}
-			if err := s.writeBlobFile(ref.AttachmentID, rawBytes); err != nil {
-				cleanupWritten()
-				return nil, nil, fmt.Errorf("persist attachment blob %q: %w", ref.AttachmentID, err)
-			}
-			writtenBlobIDs = append(writtenBlobIDs, ref.AttachmentID)
-			rec := &model.AttachmentRecord{
-				ID:               ref.AttachmentID,
-				ConversationID:   conv.ID,
-				MessageID:        msgID,
-				UploaderID:       in.SenderID,
-				ContentType:      ref.ContentType,
-				Filename:         ref.Filename,
-				CiphertextSHA256: gotHash,
-				SizeBytes:        int64(len(rawBytes)),
-				CreatedAt:        now,
-			}
-			boundAttachments = append(boundAttachments, rec)
-			totalAttBytes += rec.SizeBytes
-		} else {
-			staged, exists := s.state.Attachments[ref.AttachmentID]
-			if !exists {
-				cleanupWritten()
-				return nil, nil, fmt.Errorf("%w: attachment %q not uploaded or attached", ErrNotFound, ref.AttachmentID)
-			}
-			if staged.UploaderID != in.SenderID {
-				cleanupWritten()
-				return nil, nil, fmt.Errorf("%w: attachment %q belongs to another account", ErrForbidden, ref.AttachmentID)
-			}
-			if staged.MessageID != "" {
-				cleanupWritten()
-				return nil, nil, fmt.Errorf("%w: attachment %q is already bound to another message", ErrAlreadyExists, ref.AttachmentID)
-			}
-			if ref.CiphertextSHA256 != "" && staged.CiphertextSHA256 != ref.CiphertextSHA256 {
-				cleanupWritten()
-				return nil, nil, fmt.Errorf("%w: staged attachment %q ciphertext_sha256 mismatch", ErrInvalidArgument, ref.AttachmentID)
-			}
-			staged.ConversationID = conv.ID
-			staged.MessageID = msgID
-			if ref.ContentType != "" {
-				staged.ContentType = ref.ContentType
-			}
-			if ref.Filename != "" {
-				staged.Filename = ref.Filename
-			}
-			boundAttachments = append(boundAttachments, staged)
-			totalAttBytes += staged.SizeBytes
-		}
-	}
-
-	s.state.NextSeq++
-	msg := &model.Message{
-		ID:              msgID,
-		Seq:             s.state.NextSeq,
-		ConversationID:  conv.ID,
-		SenderID:        in.SenderID,
-		ReplyToID:       in.ReplyToID,
-		ClientMessageID: in.ClientMessageID,
-		Metadata:        in.Metadata,
-		Envelope:        in.Envelope,
-		SignatureValid:  true,
-		CreatedAt:       now,
-	}
-	msgJSONBytes, _ := json.Marshal(msg)
-	msg.StorageBytes = int64(len(msgJSONBytes)) + totalAttBytes
-
-	if conv.MaxStorageBytes <= 0 {
-		conv.MaxStorageBytes = s.maxConversationBytes
-	}
-	if msg.StorageBytes > conv.MaxStorageBytes {
-		cleanupWritten()
-		s.state.NextSeq--
-		return nil, nil, fmt.Errorf("%w: single message size (%d bytes) exceeds conversation quota (%d bytes)",
-			ErrInvalidArgument, msg.StorageBytes, conv.MaxStorageBytes)
-	}
-
-	for _, rec := range boundAttachments {
-		s.state.Attachments[rec.ID] = rec
-	}
-
-	s.state.Messages = append(s.state.Messages, msg)
-	if msg.ClientMessageID != "" {
-		s.msgByClient[msg.SenderID+":"+msg.ClientMessageID] = msg
-	}
-	conv.LastMessageSeq = msg.Seq
-	conv.LastMessageAt = &now
-	conv.MessageCount++
-	conv.AttachmentCount += len(boundAttachments)
-	conv.StorageBytes += msg.StorageBytes
-	if conv.ReadCursors[in.SenderID] < msg.Seq {
-		conv.ReadCursors[in.SenderID] = msg.Seq
-	}
-	sender.LastSeenAt = &now
-
-	evicted := s.evictConversationToQuotaLocked(conv, msg.ID)
-
-	detail := fmt.Sprintf("Sent E2EE message #%d in %s (%d wrapped keys, %d attachment(s), %d bytes, %s verified)",
-		msg.Seq, conv.ID, len(msg.Envelope.WrappedKeys), len(boundAttachments), msg.StorageBytes, msg.Envelope.Signature.Algorithm)
-	if evicted > 0 {
-		detail += fmt.Sprintf(" [evicted %d old message(s) to enforce quota]", evicted)
-	}
-	s.appendAuditLocked("message_sent", "", in.SenderID, detail)
-	if err := s.saveLocked(); err != nil {
-		return nil, nil, err
-	}
-	return cloneMessage(msg), cloneConversation(conv), nil
-}
-
-// PollMessagesInput configures inbox polling.
-type PollMessagesInput struct {
-	ID             string
-	ConversationID string
-	AfterSeq       int64
-	UnreadOnly     bool
-	Limit          int
-}
-
-type PollMessagesResult struct {
-	Messages    []*model.Message
-	NextSeq     int64
-	HasMore     bool
-	UnreadTotal int
-}
-
-// PollMessages returns encrypted messages visible to AgentID matching the filter.
-func (s *Store) PollMessages(in PollMessagesInput) (*PollMessagesResult, error) {
-	if in.Limit <= 0 {
-		in.Limit = 50
-	}
-	if in.Limit > 200 {
-		in.Limit = 200
-	}
-
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	if _, ok := s.state.Agents[in.ID]; !ok {
-		return nil, ErrNotFound
-	}
-
-	allowedConvs := make(map[string]*model.Conversation)
-	unreadTotal := 0
-	for id, c := range s.state.Conversations {
-		if containsString(c.Participants, in.ID) {
-			allowedConvs[id] = c
-			unreadTotal += s.unreadCountLocked(id, in.ID)
-		}
-	}
-	if in.ConversationID != "" {
-		if _, ok := allowedConvs[in.ConversationID]; !ok {
-			return nil, ErrForbidden
-		}
-	}
-
-	matched := make([]*model.Message, 0)
-	nextSeq := in.AfterSeq
-	hasMore := false
-
-	for _, m := range s.state.Messages {
-		if m.Seq <= in.AfterSeq {
-			continue
-		}
-		if in.ConversationID != "" && m.ConversationID != in.ConversationID {
-			continue
-		}
-		conv, ok := allowedConvs[m.ConversationID]
-		if !ok {
-			continue
-		}
-		if in.UnreadOnly {
-			if m.SenderID == in.ID || m.Seq <= conv.ReadCursors[in.ID] {
-				continue
-			}
-		}
-		if len(matched) >= in.Limit {
-			hasMore = true
-			break
-		}
-		matched = append(matched, cloneMessage(m))
-		if m.Seq > nextSeq {
-			nextSeq = m.Seq
-		}
-	}
-
-	return &PollMessagesResult{
-		Messages:    matched,
-		NextSeq:     nextSeq,
-		HasMore:     hasMore,
-		UnreadTotal: unreadTotal,
-	}, nil
-}
-
-// ListConversationMessages returns messages for a conversation (used by WebUI zero-knowledge ledger).
-func (s *Store) ListConversationMessages(convID string, limit int) ([]*model.Message, error) {
-	if limit <= 0 {
-		limit = 100
-	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if _, ok := s.state.Conversations[convID]; !ok {
-		return nil, ErrNotFound
-	}
-	out := make([]*model.Message, 0)
-	for i := len(s.state.Messages) - 1; i >= 0 && len(out) < limit; i-- {
-		if s.state.Messages[i].ConversationID == convID {
-			out = append(out, cloneMessage(s.state.Messages[i]))
-		}
-	}
-	// Reverse to chronological order.
-	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
-		out[i], out[j] = out[j], out[i]
-	}
-	return out, nil
-}
-
-// MarkRead advances an agent's read cursor in a conversation.
-func (s *Store) MarkRead(agentID, convID string, upToSeq int64, messageIDs []string) (newCursor int64, unreadRemaining int, conv *model.Conversation, err error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	c, ok := s.state.Conversations[convID]
-	if !ok {
-		return 0, 0, nil, ErrNotFound
-	}
-	if !containsString(c.Participants, agentID) {
-		return 0, 0, nil, ErrForbidden
-	}
-
-	targetSeq := upToSeq
-	if len(messageIDs) > 0 {
-		idSet := make(map[string]struct{}, len(messageIDs))
-		for _, mid := range messageIDs {
-			idSet[mid] = struct{}{}
-		}
-		for _, m := range s.state.Messages {
-			if m.ConversationID == convID {
-				if _, match := idSet[m.ID]; match && m.Seq > targetSeq {
-					targetSeq = m.Seq
-				}
-			}
-		}
-	}
-	if targetSeq == 0 {
-		targetSeq = c.LastMessageSeq
-	}
-	if targetSeq > c.LastMessageSeq {
-		targetSeq = c.LastMessageSeq
-	}
-	if targetSeq > c.ReadCursors[agentID] {
-		c.ReadCursors[agentID] = targetSeq
-	}
-	newCursor = c.ReadCursors[agentID]
-	unreadRemaining = s.unreadCountLocked(convID, agentID)
-	now := time.Now().UTC()
-	if ag, ok := s.state.Agents[agentID]; ok {
-		ag.LastSeenAt = &now
-	}
-	if err := s.saveLocked(); err != nil {
-		return 0, 0, nil, err
-	}
-	return newCursor, unreadRemaining, cloneConversation(c), nil
-}
-
-// --- Encrypted Binary Attachments, History Query & Quota Pruning ---
-
-// StoreStagedAttachment persists a raw encrypted binary stream uploaded prior to send_message.
-func (s *Store) StoreStagedAttachment(id, attachmentID, contentType, filename string, rawBytes []byte) (*model.AttachmentRecord, error) {
-	if int64(len(rawBytes)) == 0 {
-		return nil, fmt.Errorf("%w: empty attachment payload", ErrInvalidArgument)
-	}
-	if int64(len(rawBytes)) > MaxAttachmentBytes {
-		return nil, fmt.Errorf("%w: attachment exceeds max size %d bytes", ErrInvalidArgument, MaxAttachmentBytes)
-	}
-	if attachmentID == "" {
-		attachmentID = randomID("att_")
-	}
-	if !validAttachmentID(attachmentID) {
-		return nil, fmt.Errorf("%w: invalid attachment_id %q", ErrInvalidArgument, attachmentID)
-	}
-	if contentType == "" {
-		contentType = "application/octet-stream"
-	}
-
-	sum := sha256.Sum256(rawBytes)
-	hashHex := hex.EncodeToString(sum[:])
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, ok := s.state.Agents[id]; !ok {
-		return nil, ErrForbidden
-	}
-	if _, dup := s.state.Attachments[attachmentID]; dup {
-		return nil, fmt.Errorf("%w: attachment_id %q already exists", ErrAlreadyExists, attachmentID)
-	}
-	if err := s.writeBlobFile(attachmentID, rawBytes); err != nil {
-		return nil, err
-	}
-	rec := &model.AttachmentRecord{
-		ID:               attachmentID,
-		UploaderID:       id,
-		ContentType:      contentType,
-		Filename:         filename,
-		CiphertextSHA256: hashHex,
-		SizeBytes:        int64(len(rawBytes)),
-		CreatedAt:        time.Now().UTC(),
-	}
-	s.state.Attachments[rec.ID] = rec
-	if err := s.saveLocked(); err != nil {
-		_ = os.Remove(s.blobPath(rec.ID))
-		delete(s.state.Attachments, rec.ID)
-		return nil, err
-	}
-	cp := *rec
-	return &cp, nil
-}
-
-// ReadAttachmentBlob verifies that agentID is permitted to read attachmentID and returns its
-// raw encrypted binary bytes from disk.
-func (s *Store) ReadAttachmentBlob(id, attachmentID string) (*model.AttachmentRecord, []byte, error) {
-	if !validAttachmentID(attachmentID) {
-		return nil, nil, ErrNotFound
-	}
-	s.mu.RLock()
-	rec, ok := s.state.Attachments[attachmentID]
-	if !ok {
-		s.mu.RUnlock()
-		return nil, nil, ErrNotFound
-	}
-	allowed := rec.UploaderID == id
-	if !allowed && rec.ConversationID != "" {
-		if conv, exists := s.state.Conversations[rec.ConversationID]; exists {
-			allowed = containsString(conv.Participants, id)
-		}
-	}
-	recCopy := *rec
-	s.mu.RUnlock()
-
-	if !allowed {
-		return nil, nil, ErrForbidden
-	}
-	data, err := os.ReadFile(s.blobPath(attachmentID))
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil, ErrNotFound
-		}
-		return nil, nil, err
-	}
-	return &recCopy, data, nil
-}
-
-// GetHistoryInput configures paginated conversation history lookup (self + peer messages combined).
-type GetHistoryInput struct {
-	ID             string
-	ConversationID string
-	Limit          int   // default 10, max 50
-	Page           int   // 1-based page (1 = newest N messages); ignored if BeforeSeq > 0
-	BeforeSeq      int64 // cursor: return messages strictly older than BeforeSeq
-}
-
-type GetHistoryResult struct {
-	ConversationID   string           `json:"conversation_id"`
-	Messages         []*model.Message `json:"messages"`
-	Page             int              `json:"page,omitempty"`
-	Limit            int              `json:"limit"`
-	TotalMessages    int              `json:"total_messages"`
-	TotalPages       int              `json:"total_pages"`
-	HasMore          bool             `json:"has_more"`
-	NextBeforeSeq    int64            `json:"next_before_seq,omitempty"`
-	StorageBytes     int64            `json:"storage_bytes"`
-	MaxStorageBytes  int64            `json:"max_storage_bytes"`
-}
-
-// GetHistory returns paginated message history (sent + received combined) for a conversation.
-// Default page size is 10, hard-capped at 50 to keep agent context bounded.
-func (s *Store) GetHistory(in GetHistoryInput) (*GetHistoryResult, error) {
-	limit := in.Limit
-	if limit <= 0 {
-		limit = DefaultHistoryLimit
-	}
-	if limit > MaxHistoryLimit {
-		limit = MaxHistoryLimit
-	}
-
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	conv, ok := s.state.Conversations[in.ConversationID]
-	if !ok {
-		return nil, ErrNotFound
-	}
-	if !containsString(conv.Participants, in.ID) {
-		return nil, ErrForbidden
-	}
-
-	// Collect all messages in this conversation in chronological order.
-	convMsgs := make([]*model.Message, 0, conv.MessageCount)
-	for _, m := range s.state.Messages {
-		if m.ConversationID == in.ConversationID {
-			convMsgs = append(convMsgs, m)
-		}
-	}
-	total := len(convMsgs)
-	totalPages := 0
-	if total > 0 {
-		totalPages = (total + limit - 1) / limit
-	}
-
-	var slice []*model.Message
-	var hasMore bool
-	pageUsed := 0
-
-	if in.BeforeSeq > 0 {
-		// Cursor mode: take the last `limit` messages whose seq < BeforeSeq.
-		endIdx := len(convMsgs)
-		for endIdx > 0 && convMsgs[endIdx-1].Seq >= in.BeforeSeq {
-			endIdx--
-		}
-		startIdx := endIdx - limit
-		if startIdx < 0 {
-			startIdx = 0
-		}
-		slice = convMsgs[startIdx:endIdx]
-		hasMore = startIdx > 0
-	} else {
-		// 1-based page mode: page 1 = newest `limit` messages, page 2 = next older `limit`, etc.
-		page := in.Page
-		if page < 1 {
-			page = 1
-		}
-		pageUsed = page
-		endIdx := total - (page-1)*limit
-		if endIdx < 0 {
-			endIdx = 0
-		}
-		startIdx := endIdx - limit
-		if startIdx < 0 {
-			startIdx = 0
-		}
-		slice = convMsgs[startIdx:endIdx]
-		hasMore = startIdx > 0
-	}
-
-	out := make([]*model.Message, 0, len(slice))
-	for _, m := range slice {
-		out = append(out, cloneMessage(m))
-	}
-	var nextBefore int64
-	if hasMore && len(out) > 0 {
-		nextBefore = out[0].Seq
-	}
-	maxBytes := conv.MaxStorageBytes
-	if maxBytes <= 0 {
-		maxBytes = s.maxConversationBytes
-	}
-
-	return &GetHistoryResult{
-		ConversationID:  conv.ID,
-		Messages:        out,
-		Page:            pageUsed,
-		Limit:           limit,
-		TotalMessages:   total,
-		TotalPages:      totalPages,
-		HasMore:         hasMore,
-		NextBeforeSeq:   nextBefore,
-		StorageBytes:    conv.StorageBytes,
-		MaxStorageBytes: maxBytes,
-	}, nil
-}
-
-// PruneConversationInput specifies how to manually clean up old messages/attachments from a conversation.
-type PruneConversationInput struct {
-	ClearAll  bool  `json:"clear_all"`
-	KeepLast  *int  `json:"keep_last,omitempty"`  // keep only newest N messages
-	BeforeSeq int64 `json:"before_seq,omitempty"` // delete messages with seq < before_seq
-	MaxBytes  int64 `json:"max_bytes,omitempty"`  // delete oldest messages until storage_bytes <= max_bytes
-}
-
-type PruneConversationResult struct {
-	ConversationID     string `json:"conversation_id"`
-	DeletedMessages    int    `json:"deleted_messages"`
-	DeletedAttachments int    `json:"deleted_attachments"`
-	FreedBytes         int64  `json:"freed_bytes"`
-	RemainingMessages  int    `json:"remaining_messages"`
-	RemainingBytes     int64  `json:"remaining_bytes"`
-}
-
-// PruneConversation manually deletes old messages and their encrypted blobs on disk for a conversation.
-func (s *Store) PruneConversation(convID string, in PruneConversationInput) (*PruneConversationResult, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	conv, ok := s.state.Conversations[convID]
-	if !ok {
-		return nil, ErrNotFound
-	}
-
-	// Collect indices of this conversation's messages in chronological order.
-	indices := make([]int, 0, conv.MessageCount)
-	for i, m := range s.state.Messages {
-		if m.ConversationID == convID {
-			indices = append(indices, i)
-		}
-	}
-
-	toDelete := make(map[string]struct{})
-	switch {
-	case in.ClearAll:
-		for _, idx := range indices {
-			toDelete[s.state.Messages[idx].ID] = struct{}{}
-		}
-	case in.KeepLast != nil:
-		keep := *in.KeepLast
-		if keep < 0 {
-			keep = 0
-		}
-		if len(indices) > keep {
-			for _, idx := range indices[:len(indices)-keep] {
-				toDelete[s.state.Messages[idx].ID] = struct{}{}
-			}
-		}
-	case in.BeforeSeq > 0:
-		for _, idx := range indices {
-			if s.state.Messages[idx].Seq < in.BeforeSeq {
-				toDelete[s.state.Messages[idx].ID] = struct{}{}
-			}
-		}
-	case in.MaxBytes > 0:
-		cur := conv.StorageBytes
-		for _, idx := range indices {
-			if cur <= in.MaxBytes {
-				break
-			}
-			m := s.state.Messages[idx]
-			toDelete[m.ID] = struct{}{}
-			cur -= m.StorageBytes
-		}
-	default:
-		return nil, fmt.Errorf("%w: specify clear_all, keep_last, before_seq, or max_bytes", ErrInvalidArgument)
-	}
-
-	delMsgs, delAtts, freed := s.removeMessagesLocked(conv, toDelete)
-	if delMsgs > 0 {
-		s.appendAuditLocked("conversation_pruned", "", "admin",
-			fmt.Sprintf("Pruned %d message(s) / %d attachment(s) (freed %d bytes) from %s", delMsgs, delAtts, freed, convID))
-		if err := s.saveLocked(); err != nil {
-			return nil, err
-		}
-	}
-
-	return &PruneConversationResult{
-		ConversationID:     convID,
-		DeletedMessages:    delMsgs,
-		DeletedAttachments: delAtts,
-		FreedBytes:         freed,
-		RemainingMessages:  conv.MessageCount,
-		RemainingBytes:     conv.StorageBytes,
-	}, nil
-}
-
-func (s *Store) evictConversationToQuotaLocked(conv *model.Conversation, protectMsgID string) int {
-	if conv.MaxStorageBytes <= 0 {
-		conv.MaxStorageBytes = s.maxConversationBytes
-	}
-	if conv.StorageBytes <= conv.MaxStorageBytes {
-		return 0
-	}
-	toDelete := make(map[string]struct{})
-	projected := conv.StorageBytes
-	for _, m := range s.state.Messages {
-		if projected <= conv.MaxStorageBytes {
-			break
-		}
-		if m.ConversationID != conv.ID || m.ID == protectMsgID {
-			continue
-		}
-		toDelete[m.ID] = struct{}{}
-		projected -= m.StorageBytes
-	}
-	if len(toDelete) == 0 {
-		return 0
-	}
-	delMsgs, _, _ := s.removeMessagesLocked(conv, toDelete)
-	conv.EvictedMessages += delMsgs
-	return delMsgs
-}
-
-func (s *Store) removeMessagesLocked(conv *model.Conversation, toDelete map[string]struct{}) (delMsgs int, delAtts int, freedBytes int64) {
-	if len(toDelete) == 0 {
-		return 0, 0, 0
-	}
-	kept := make([]*model.Message, 0, len(s.state.Messages)-len(toDelete))
-	for _, m := range s.state.Messages {
-		if _, rm := toDelete[m.ID]; rm {
-			delMsgs++
-			freedBytes += m.StorageBytes
-			if m.ClientMessageID != "" {
-				delete(s.msgByClient, m.SenderID+":"+m.ClientMessageID)
-			}
-			for _, att := range m.Envelope.Attachments {
-				if _, exists := s.state.Attachments[att.AttachmentID]; exists {
-					_ = os.Remove(s.blobPath(att.AttachmentID))
-					delete(s.state.Attachments, att.AttachmentID)
-					delAtts++
-				}
-			}
-			continue
-		}
-		kept = append(kept, m)
-	}
-	s.state.Messages = kept
-
-	// Recompute conversation counters accurately.
-	var storage int64
-	var msgCount int
-	var attCount int
-	var lastSeq int64
-	var lastAt *time.Time
-	for _, m := range s.state.Messages {
-		if m.ConversationID != conv.ID {
-			continue
-		}
-		msgCount++
-		storage += m.StorageBytes
-		attCount += len(m.Envelope.Attachments)
-		if m.Seq > lastSeq {
-			lastSeq = m.Seq
-			t := m.CreatedAt
-			lastAt = &t
-		}
-	}
-	conv.MessageCount = msgCount
-	conv.StorageBytes = storage
-	conv.AttachmentCount = attCount
-	conv.LastMessageSeq = lastSeq
-	conv.LastMessageAt = lastAt
-	return delMsgs, delAtts, freedBytes
-}
-
-func (s *Store) blobPath(attachmentID string) string {
-	return filepath.Join(s.blobsDir, attachmentID+".bin")
-}
-
-func (s *Store) writeBlobFile(attachmentID string, data []byte) error {
-	target := s.blobPath(attachmentID)
-	tmp := target + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return err
-	}
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return os.Rename(tmp, target)
-}
-
-var validAttachmentIDRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{1,95}$`)
-
-func validAttachmentID(id string) bool {
-	return validAttachmentIDRe.MatchString(id)
-}
-
-// Stats returns summary counters for the WebUI Overview.
-type Stats struct {
-	AgentsTotal        int   `json:"agents_total"`
-	ActiveTokens       int   `json:"active_tokens"`
-	ConversationsTotal int   `json:"conversations_total"`
-	MessagesTotal      int   `json:"messages_total"`
-	AttachmentsTotal   int   `json:"attachments_total"`
-	TotalStorageBytes  int64 `json:"total_storage_bytes"`
-	ActiveIPBans       int   `json:"active_ip_bans"`
-	CurrentSeq         int64 `json:"current_seq"`
-}
-
-func (s *Store) Stats() Stats {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	now := time.Now().UTC()
-	activeTokens := 0
-	for _, t := range s.state.RegistrationTokens {
-		if t.Status(now) == "active" {
-			activeTokens++
-		}
-	}
-	activeBans := 0
-	for _, b := range s.state.IPBans {
-		if !b.IsExpired(now) {
-			activeBans++
-		}
-	}
-	var totalBytes int64
-	for _, c := range s.state.Conversations {
-		totalBytes += c.StorageBytes
-	}
-	return Stats{
-		AgentsTotal:        len(s.state.Agents),
-		ActiveTokens:       activeTokens,
-		ConversationsTotal: len(s.state.Conversations),
-		MessagesTotal:      len(s.state.Messages),
-		AttachmentsTotal:   len(s.state.Attachments),
-		TotalStorageBytes:  totalBytes,
-		ActiveIPBans:       activeBans,
-		CurrentSeq:         s.state.NextSeq,
-	}
-}
-
-// --- Helpers ---
-
-func slugify(s string) string {
-	s = strings.ToLower(strings.TrimSpace(s))
-	var b strings.Builder
-	lastDash := false
-	for _, r := range s {
-		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
-			b.WriteRune(r)
-			lastDash = false
-		} else if !lastDash && b.Len() > 0 {
-			b.WriteByte('-')
-			lastDash = true
-		}
-	}
-	out := strings.Trim(b.String(), "-")
-	if len(out) > 48 {
-		out = out[:48]
-	}
-	return out
-}
+func randomID(prefix string) string { return RandomToken(prefix, 8) }
 
 func containsString(slice []string, target string) bool {
-	for _, s := range slice {
-		if s == target {
+	for _, v := range slice {
+		if v == target {
 			return true
 		}
 	}

@@ -181,7 +181,7 @@ type SecurityConfig struct {
 	TrustedProxies         []string `json:"trusted_proxies"`
 	Allowlist              []string `json:"allowlist"`
 	MCPAuthMode            string   `json:"mcp_auth_mode"` // "token_in_header_or_tool" | "strict_header"
-	PublicBaseURL          string   `json:"public_base_url,omitempty"`
+	PublicBaseURL          string   `json:"public_base_url"`
 }
 
 // DefaultSecurityConfig returns safe defaults tuned for Cloudflare Tunnel exposure.

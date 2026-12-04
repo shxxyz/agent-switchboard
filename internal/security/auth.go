@@ -16,28 +16,39 @@ import (
 const (
 	AdminCookieName = "sb_admin_session"
 	sessionTTL      = 24 * time.Hour
+
+	// Local admin login throttling. Deliberately independent from the public IP blacklist:
+	// a typo on the local console must never blacklist the operator's public address.
+	loginWindow      = 15 * time.Minute
+	loginMaxFailures = 5
+	loginLockout     = 5 * time.Minute
 )
 
 type adminSession struct {
 	expiresAt time.Time
 }
 
-// AdminAuth manages WebUI admin password authentication and session cookies.
+type loginState struct {
+	failures  []time.Time
+	lockedTil time.Time
+}
+
+// AdminAuth manages WebUI password authentication, sessions and local login throttling.
 type AdminAuth struct {
 	st       *store.Store
 	mu       sync.RWMutex
 	sessions map[string]adminSession
-	apiKey   string // optional admin password / bearer token for CLI/automation
+	logins   map[string]*loginState
 }
 
-// NewAdminAuth initializes admin authentication.
-// If envPassword is provided, it updates/sets the admin password hash.
-// If neither envPassword nor a stored hash exists, it generates a random password and returns it
-// as generatedPassword so main() can print it on first boot.
+// NewAdminAuth initialises admin authentication.
+// If envPassword is set it becomes the active password; otherwise an existing hash is reused,
+// and on very first boot a random password is generated and returned for one-time display.
 func NewAdminAuth(st *store.Store, envPassword string) (auth *AdminAuth, generatedPassword string, err error) {
 	auth = &AdminAuth{
 		st:       st,
 		sessions: make(map[string]adminSession),
+		logins:   make(map[string]*loginState),
 	}
 
 	envPassword = strings.TrimSpace(envPassword)
@@ -46,7 +57,6 @@ func NewAdminAuth(st *store.Store, envPassword string) (auth *AdminAuth, generat
 		if err := st.SetAdminPasswordHash(hash, salt); err != nil {
 			return nil, "", err
 		}
-		auth.apiKey = envPassword
 		return auth, "", nil
 	}
 
@@ -55,7 +65,6 @@ func NewAdminAuth(st *store.Store, envPassword string) (auth *AdminAuth, generat
 		return auth, "", nil
 	}
 
-	// First boot without SWITCHBOARD_ADMIN_PASSWORD: generate strong random password.
 	generatedPassword = store.RandomToken("sb_adm_", 16)
 	hash, salt := hashPassword(generatedPassword, "")
 	if err := st.SetAdminPasswordHash(hash, salt); err != nil {
@@ -72,6 +81,52 @@ func (a *AdminAuth) VerifyPassword(password string) bool {
 	}
 	candidate, _ := hashPassword(password, salt)
 	return subtle.ConstantTimeCompare([]byte(candidate), []byte(storedHash)) == 1
+}
+
+// AllowLogin reports whether ip may attempt a login now; when blocked it returns Retry-After seconds.
+func (a *AdminAuth) AllowLogin(ip string) (bool, int) {
+	a.mu.RLock()
+	st := a.logins[ip]
+	a.mu.RUnlock()
+	if st == nil {
+		return true, 0
+	}
+	now := time.Now().UTC()
+	if now.Before(st.lockedTil) {
+		return false, int(st.lockedTil.Sub(now).Seconds()) + 1
+	}
+	return true, 0
+}
+
+// RecordLoginFailure records a failed attempt and locks the IP once the threshold is reached.
+func (a *AdminAuth) RecordLoginFailure(ip string) {
+	now := time.Now().UTC()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	st := a.logins[ip]
+	if st == nil {
+		st = &loginState{}
+		a.logins[ip] = st
+	}
+	kept := st.failures[:0]
+	for _, t := range st.failures {
+		if now.Sub(t) < loginWindow {
+			kept = append(kept, t)
+		}
+	}
+	st.failures = append(kept, now)
+	if len(st.failures) >= loginMaxFailures {
+		st.lockedTil = now.Add(loginLockout)
+		st.failures = nil
+		a.st.RecordAudit("admin_login_locked", ip, "admin", "Local WebUI login locked after repeated failures")
+	}
+}
+
+// ResetLoginFailures clears the counter after a successful login.
+func (a *AdminAuth) ResetLoginFailures(ip string) {
+	a.mu.Lock()
+	delete(a.logins, ip)
+	a.mu.Unlock()
 }
 
 // CreateSession issues a new HttpOnly session token.
@@ -94,7 +149,7 @@ func (a *AdminAuth) RevokeSession(token string) {
 	a.mu.Unlock()
 }
 
-// IsAuthenticated checks either the admin session cookie or Authorization: Bearer <admin-password>.
+// IsAuthenticated checks the session cookie or Authorization: Bearer <admin-password>.
 func (a *AdminAuth) IsAuthenticated(r *http.Request) bool {
 	if cookie, err := r.Cookie(AdminCookieName); err == nil && cookie.Value != "" {
 		a.mu.RLock()
@@ -107,16 +162,13 @@ func (a *AdminAuth) IsAuthenticated(r *http.Request) bool {
 			a.RevokeSession(cookie.Value)
 		}
 	}
-
-	if bearer := ExtractBearerToken(r); bearer != "" {
-		if a.VerifyPassword(bearer) {
-			return true
-		}
+	if bearer := ExtractBearerToken(r); bearer != "" && a.VerifyPassword(bearer) {
+		return true
 	}
 	return false
 }
 
-// ExtractBearerToken checks Authorization: Bearer, X-Switchboard-Token, and ?token=.
+// ExtractBearerToken reads the token from Authorization, X-Switchboard-Token, or ?token=.
 func ExtractBearerToken(r *http.Request) string {
 	if h := strings.TrimSpace(r.Header.Get("Authorization")); h != "" {
 		if len(h) > 7 && strings.EqualFold(h[:7], "Bearer ") {
@@ -138,7 +190,6 @@ func hashPassword(password, salt string) (hashHex string, saltHex string) {
 		_, _ = rand.Read(b)
 		salt = hex.EncodeToString(b)
 	}
-	// Iterated SHA-256 stretching (zero external deps, fast enough for single-admin login, strong against offline guessing).
 	cur := sha256.Sum256([]byte(salt + ":" + password))
 	for i := 0; i < 65536; i++ {
 		cur = sha256.Sum256(append(cur[:], salt...))

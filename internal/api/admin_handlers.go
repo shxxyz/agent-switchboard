@@ -3,6 +3,7 @@ package api
 import (
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -24,11 +25,18 @@ func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
+	if ok, retry := s.adminAuth.AllowLogin(s.guard.ClientIP(r)); !ok {
+		w.Header().Set("Retry-After", strconv.Itoa(retry))
+		writeErr(w, http.StatusTooManyRequests, "login_throttled", "Too many failed logins; try again later")
+		return
+	}
 	if !s.adminAuth.VerifyPassword(req.Password) {
-		s.guard.RecordAuthFailure(r, "admin login invalid password")
+		ip := s.guard.ClientIP(r)
+		s.adminAuth.RecordLoginFailure(ip)
 		writeErr(w, http.StatusUnauthorized, "invalid_credentials", "Invalid admin password")
 		return
 	}
+	s.adminAuth.ResetLoginFailures(s.guard.ClientIP(r))
 	sessTok, exp := s.adminAuth.CreateSession()
 	secureCookie := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
 	http.SetCookie(w, &http.Cookie{
@@ -278,15 +286,20 @@ func (s *Server) handleAdminConversationMessages(w http.ResponseWriter, r *http.
 			writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET required")
 			return
 		}
-		msgs, err := s.st.ListConversationMessages(convID, 100)
+		q := r.URL.Query()
+		limit, _ := strconv.Atoi(q.Get("limit"))
+		beforeSeq, _ := strconv.ParseInt(q.Get("before_seq"), 10, 64)
+		msgs, hasMore, nextBefore, err := s.st.ListConversationMessagesPage(convID, beforeSeq, limit)
 		if err != nil {
 			writeStoreErr(w, err)
 			return
 		}
 		conv, _ := s.st.GetConversation(convID)
 		writeJSON(w, http.StatusOK, map[string]any{
-			"conversation": conv,
-			"messages":     msgs,
+			"conversation":    conv,
+			"messages":        msgs,
+			"has_more":        hasMore,
+			"next_before_seq": nextBefore,
 		})
 	case "prune":
 		if r.Method != http.MethodPost {

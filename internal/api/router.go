@@ -40,7 +40,6 @@ func NewServer(st *store.Store, adminAuth *security.AdminAuth, defaultPublicBase
 	guard := security.NewGuard(st)
 	wsHub := ws.NewHub(st, bus, guard)
 	svc := service.New(st, bus, wsHub)
-	mcpSrv := mcp.NewServer(st, svc, bus, guard)
 
 	defaultPublicBaseURL = strings.TrimRight(strings.TrimSpace(defaultPublicBaseURL), "/")
 	if defaultPublicBaseURL == "" {
@@ -54,9 +53,11 @@ func NewServer(st *store.Store, adminAuth *security.AdminAuth, defaultPublicBase
 		adminAuth:            adminAuth,
 		wsHub:                wsHub,
 		svc:                  svc,
-		mcpSrv:               mcpSrv,
 		defaultPublicBaseURL: defaultPublicBaseURL,
 	}
+	// The MCP surface must advertise the configured public origin, not r.Host,
+	// otherwise agents behind Cloudflare Tunnel receive unreachable endpoints.
+	s.mcpSrv = mcp.NewServer(st, svc, bus, guard, s.publicBaseURLs)
 
 	// --- 1. Public Agent / MCP / WSS Router (Exposed to Cloudflare Tunnel) ---
 	publicMux := http.NewServeMux()
@@ -69,7 +70,7 @@ func NewServer(st *store.Store, adminAuth *security.AdminAuth, defaultPublicBase
 	})
 
 	// Unified MCP Endpoint (Streamable HTTP + SSE)
-	publicMux.Handle("/mcp", mcpSrv)
+	publicMux.Handle("/mcp", s.mcpSrv)
 
 	// WebSocket real-time event stream (wss:// behind Cloudflare Tunnel)
 	publicMux.Handle("/ws", wsHub)
@@ -125,10 +126,18 @@ func NewServer(st *store.Store, adminAuth *security.AdminAuth, defaultPublicBase
 	// Embedded WebUI static files
 	staticSub, _ := fs.Sub(webui.StaticFS, "static")
 	fileServer := http.FileServer(http.FS(staticSub))
-	adminMux.Handle("/", securityHeadersMiddleware(fileServer))
+	adminMux.Handle("/", noStore(securityHeadersMiddleware(fileServer)))
 
-	s.adminHandler = adminMux
+	s.adminHandler = noStore(adminMux)
 	return s
+}
+
+// noStore keeps operator console responses out of any cache.
+func noStore(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store, max-age=0")
+		next.ServeHTTP(w, r)
+	})
 }
 
 // PublicHandler returns the HTTP handler for the public-facing MCP / Agent API / WSS port.

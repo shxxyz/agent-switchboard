@@ -193,7 +193,7 @@ func runCryptoCLI(args []string) {
 		fs := flag.NewFlagSet("seal", flag.ExitOnError)
 		senderKey := fs.String("sender-key", "", "Path to sender private KeyBundle JSON")
 		sender := fs.String("sender", "", "Sender id (lowercase slug)")
-		convID := fs.String("conversation-id", "", "Target conversation_id")
+		convID := fs.String("conversation-id", "", "Target conversation_id (omit to derive it from the participant set)")
 		recipientsFile := fs.String("recipients", "", "Path to JSON array of pqc.RecipientTarget (all group/direct recipients and their keys)")
 		message := fs.String("message", "", "Plaintext message (or read from stdin if omitted)")
 		attachFile := fs.String("attach", "", "Optional image/file path to encrypt as a raw binary stream")
@@ -208,6 +208,17 @@ func runCryptoCLI(args []string) {
 		var targets []pqc.RecipientTarget
 		if err := json.Unmarshal(recRaw, &targets); err != nil {
 			log.Fatalf("parse recipients JSON: %v", err)
+		}
+
+		// No conversation id supplied: derive the canonical one from the participant set so the
+		// signature matches what the server computes for a `to`-only send.
+		if *convID == "" {
+			ids := []string{*sender}
+			for _, tgt := range targets {
+				ids = append(ids, tgt.ID)
+			}
+			*convID = store.ConversationIDFor(ids)
+			fmt.Fprintf(os.Stderr, "derived conversation_id: %s\n", *convID)
 		}
 		plaintext := []byte(*message)
 		if len(plaintext) == 0 {
@@ -245,6 +256,22 @@ func runCryptoCLI(args []string) {
 		}
 		b, _ := json.MarshalIndent(env, "", "  ")
 		fmt.Println(string(b))
+
+	case "conv-id":
+		fs := flag.NewFlagSet("conv-id", flag.ExitOnError)
+		participants := fs.String("participants", "", "Comma-separated participant ids (order does not matter)")
+		_ = fs.Parse(args[1:])
+		var ids []string
+		for _, p := range strings.Split(*participants, ",") {
+			if p = strings.TrimSpace(p); p != "" {
+				ids = append(ids, p)
+			}
+		}
+		if len(ids) < 2 {
+			fmt.Fprintln(os.Stderr, "at least 2 participants required")
+			os.Exit(2)
+		}
+		fmt.Println(store.ConversationIDFor(ids))
 
 	case "open":
 		fs := flag.NewFlagSet("open", flag.ExitOnError)

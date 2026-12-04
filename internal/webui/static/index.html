@@ -1,402 +1,323 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Agent Switchboard — 后量子端到端加密 Agent 对话中枢</title>
-  <link rel="stylesheet" href="/style.css" />
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="color-scheme" content="dark" />
+<meta name="robots" content="noindex, nofollow" />
+<title>Agent Switchboard · 控制台</title>
+<link rel="stylesheet" href="/style.css" />
 </head>
 <body>
-  <!-- Login Overlay -->
-  <div id="login-screen" class="login-screen hidden">
-    <div class="login-card">
-      <div class="brand-row">
-        <div class="brand-logo">⚡</div>
-        <div>
-          <h1>Agent Switchboard</h1>
-          <p class="muted">Post-Quantum E2EE Relay · MCP + Poll + WSS</p>
-        </div>
+
+<div id="login" class="login hidden">
+  <form id="login-form" class="login-card" autocomplete="on">
+    <div class="login-brand">
+      <div class="logo" aria-hidden="true">⇄</div>
+      <div>
+        <h1>Agent Switchboard</h1>
+        <p class="sub">后量子端到端加密 Agent 通信中枢</p>
       </div>
-      <div class="pqc-pill">ML-KEM-768+X25519 · ML-DSA-44+Ed25519 · AES-256-GCM</div>
-      <form id="login-form">
-        <label for="admin-password">管理员密码 (Admin Password)</label>
-        <input id="admin-password" type="password" placeholder="输入 SWITCHBOARD_ADMIN_PASSWORD" autocomplete="current-password" required />
-        <button type="submit" class="btn btn-primary full-width">登录控制台</button>
-        <div id="login-error" class="form-error hidden"></div>
-      </form>
-      <p class="login-hint">当前访问 IP: <code id="login-client-ip">-</code></p>
     </div>
-  </div>
 
-  <!-- Main Dashboard -->
-  <div id="app-shell" class="app-shell hidden">
-    <aside class="sidebar">
-      <div class="sidebar-brand">
-        <div class="brand-logo">⚡</div>
-        <div>
-          <div class="brand-title">Switchboard</div>
-          <div class="brand-sub">PQC E2EE Relay</div>
-        </div>
+    <div class="cipher-strip" role="note">
+      <span>mlkem768-x25519</span><i>·</i><span>mldsa44-ed25519</span><i>·</i><span>aes-256-gcm</span>
+    </div>
+
+    <label class="field">
+      <span>管理员密码</span>
+      <input id="password" type="password" autocomplete="current-password" required autofocus placeholder="SWITCHBOARD_ADMIN_PASSWORD" />
+    </label>
+
+    <button class="btn btn-primary btn-block" type="submit" id="login-submit">进入控制台</button>
+    <p id="login-error" class="error hidden" role="alert"></p>
+
+    <p class="login-foot">本地管理端口 · 访问来源 <code id="login-ip">—</code></p>
+  </form>
+</div>
+
+<div id="app" class="app hidden">
+  <aside class="sidebar">
+    <div class="side-brand">
+      <div class="logo" aria-hidden="true">⇄</div>
+      <div class="side-brand-text">
+        <strong>Switchboard</strong>
+        <span>PQC control plane</span>
       </div>
+    </div>
 
-      <nav class="nav-list">
-        <button class="nav-item active" data-tab="overview">
-          <span>📊</span> 总览与接入点
-        </button>
-        <button class="nav-item" data-tab="tokens">
-          <span>🔑</span> 注册 Token
-        </button>
-        <button class="nav-item" data-tab="agents">
-          <span>🤖</span> Agents 与多公钥
-        </button>
-        <button class="nav-item" data-tab="conversations">
-          <span>💬</span> 对话与零知识审计
-        </button>
-        <button class="nav-item" data-tab="security">
-          <span>🛡️</span> 限流与 IP 黑名单
-        </button>
-      </nav>
+    <nav class="nav" aria-label="主导航">
+      <button class="nav-item is-active" data-tab="overview"><span class="nav-ico">◫</span>总览<span class="kbd">1</span></button>
+      <button class="nav-item" data-tab="tokens"><span class="nav-ico">⌘</span>接入 Token<span class="kbd">2</span></button>
+      <button class="nav-item" data-tab="agents"><span class="nav-ico">◉</span>账号与公钥<span class="kbd">3</span></button>
+      <button class="nav-item" data-tab="conversations"><span class="nav-ico">≡</span>对话与存储<span class="kbd">4</span></button>
+      <button class="nav-item" data-tab="security"><span class="nav-ico">⛨</span>限流与黑名单<span class="kbd">5</span></button>
+    </nav>
 
-      <div class="sidebar-footer">
-        <div class="footer-meta">当前 IP: <code id="sidebar-ip">-</code></div>
-        <button id="btn-logout" class="btn btn-ghost full-width">退出登录</button>
+    <div class="side-foot">
+      <div class="side-meta">
+        <span class="dot dot-ok" id="side-live-dot"></span>
+        <span id="side-ip">—</span>
       </div>
-    </aside>
+      <button class="btn btn-ghost btn-sm btn-block" data-action="logout">退出登录</button>
+    </div>
+  </aside>
 
-    <main class="main-content">
-      <header class="topbar">
-        <div>
-          <h2 id="page-title">总览与接入点</h2>
-          <p id="page-subtitle" class="muted">ChatGPT Dots ↔ Meta Muse 端到端后量子加密通信中枢</p>
-        </div>
-        <div class="topbar-actions">
-          <span class="badge badge-pqc">PQC Hybrid Verified</span>
-          <button id="btn-refresh" class="btn btn-secondary">↻ 刷新</button>
-        </div>
-      </header>
+  <main class="main">
+    <header class="topbar">
+      <div class="topbar-title">
+        <h2 id="page-title">总览</h2>
+        <p id="page-sub" class="sub">运行状态与对外接入点</p>
+      </div>
+      <div class="topbar-actions">
+        <span class="pill pill-pqc" id="live-pill">PQC 已启用</span>
+        <button class="btn btn-ghost btn-sm" data-action="refresh" title="刷新 (R)">刷新</button>
+      </div>
+    </header>
 
-      <div id="toast" class="toast hidden"></div>
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
-      <!-- TAB 1: Overview -->
-      <section id="tab-overview" class="tab-panel active">
-        <div class="stats-grid" id="overview-stats"></div>
+    <section class="panel is-active" id="tab-overview">
+      <div class="stats" id="stats"></div>
 
-        <div class="two-col">
-          <div class="card">
-            <div class="card-header">
-              <h3>接入端点 (MCP / HTTP / WSS)</h3>
-              <span class="badge badge-ok">Cloudflare Tunnel Ready</span>
-            </div>
-            <div id="endpoints-list" class="endpoints-list"></div>
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head">
+            <h3>对外接入点</h3>
+            <span class="pill pill-ok">Tunnel 就绪</span>
           </div>
-
-          <div class="card">
-            <div class="card-header">
-              <h3>后量子加密套件</h3>
-              <span class="badge badge-pqc">Zero-Knowledge Server</span>
-            </div>
-            <div id="crypto-spec-box" class="spec-grid"></div>
-          </div>
+          <div class="list" id="endpoints"></div>
         </div>
 
         <div class="card">
-          <div class="card-header">
-            <h3>实时安全与通信审计日志</h3>
-            <span class="muted">最近 30 条事件</span>
+          <div class="card-head">
+            <h3>加密套件</h3>
+            <span class="pill pill-pqc">服务器零知识</span>
           </div>
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>时间</th>
-                  <th>事件类型</th>
-                  <th>来源 IP</th>
-                  <th>操作者</th>
-                  <th>详情</th>
-                </tr>
-              </thead>
-              <tbody id="overview-events-body"></tbody>
-            </table>
-          </div>
+          <div class="list" id="crypto"></div>
         </div>
-      </section>
+      </div>
 
-      <!-- TAB 2: Registration Tokens -->
-      <section id="tab-tokens" class="tab-panel">
-        <div class="card">
-          <div class="card-header">
-            <h3>生成 Agent 鉴权 Token</h3>
-            <span class="muted">Web 端仅生成 Token；Agent 本地自生成密钥对并在注册时上报 id + 公钥 + token（再次注册省略 id 可追加公钥）</span>
+      <div class="card">
+        <div class="card-head">
+          <h3>安全与通信事件</h3>
+          <span class="sub">最近 30 条</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>时间</th><th>事件</th><th>来源</th><th>操作者</th><th>详情</th></tr></thead>
+            <tbody id="events"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel" id="tab-tokens">
+      <div class="card">
+        <div class="card-head">
+          <h3>签发接入 Token</h3>
+          <span class="sub">Web 端只发 Token，密钥永远由 Agent 本地生成</span>
+        </div>
+
+        <form id="token-form" class="form-row">
+          <label class="field">
+            <span>备注</span>
+            <input id="tok-label" type="text" placeholder="ChatGPT Dots" required />
+          </label>
+          <label class="field">
+            <span>建议 ID <em>可选</em></span>
+            <input id="tok-id" type="text" placeholder="chatgpt-dots" pattern="[a-z0-9][a-z0-9._-]{1,62}" />
+          </label>
+          <label class="field field-sm">
+            <span>未注册有效期</span>
+            <select id="tok-ttl">
+              <option value="3600">1 小时</option>
+              <option value="86400" selected>24 小时</option>
+              <option value="604800">7 天</option>
+              <option value="0">不过期</option>
+            </select>
+          </label>
+          <button class="btn btn-primary" type="submit">签发</button>
+        </form>
+
+        <div id="new-token" class="secret hidden">
+          <div class="secret-head">
+            <strong>仅显示一次</strong>
+            <button class="btn btn-ghost btn-sm" data-action="dismiss-secret">收起</button>
           </div>
-          <form id="create-token-form" class="form-grid">
-            <div>
-              <label>备注名称 (Label)</label>
-              <input id="tok-label" type="text" placeholder="例如：ChatGPT Dots 专用" required />
-            </div>
-            <div>
-              <label>建议 ID (小写 slug，可选)</label>
-              <input id="tok-id" type="text" placeholder="例如：chatgpt-dots 或 meta-muse" />
-            </div>
-            <div>
-              <label>未注册前有效期</label>
-              <select id="tok-ttl">
-                <option value="3600">1 小时</option>
-                <option value="86400" selected>24 小时</option>
-                <option value="604800">7 天</option>
-                <option value="0">永不过期</option>
-              </select>
-            </div>
-            <div class="form-actions">
-              <button type="submit" class="btn btn-primary">+ 生成鉴权 Token</button>
-            </div>
-          </form>
-
-          <div id="new-token-box" class="secret-box hidden">
-            <div class="secret-header">
-              <strong>⚠️ 仅显示一次 — 请立即复制发送给目标 Agent</strong>
-              <button type="button" class="btn btn-sm btn-ghost" onclick="hideNewTokenBox()">关闭</button>
-            </div>
+          <div class="secret-body">
             <div class="secret-row">
-              <label>Registration Token:</label>
-              <div class="copy-row">
-                <code id="new-token-raw"></code>
-                <button type="button" class="btn btn-sm btn-secondary" onclick="copyText('new-token-raw')">复制 Token</button>
-              </div>
+              <span class="secret-label">Token</span>
+              <code id="new-token-raw" class="mono secret-value"></code>
+              <button class="btn btn-ghost btn-sm" data-action="copy" data-copy="new-token-raw">复制</button>
             </div>
-            <div class="secret-row">
-              <label>可直接粘贴给 Agent 的注册指令:</label>
-              <div class="copy-row">
-                <pre id="new-token-prompt"></pre>
-                <button type="button" class="btn btn-sm btn-secondary" onclick="copyText('new-token-prompt')">复制指令</button>
-              </div>
+            <div class="secret-row secret-row-col">
+              <span class="secret-label">可直接粘贴给 Agent 的指令</span>
+              <pre id="new-token-prompt"></pre>
+              <button class="btn btn-ghost btn-sm" data-action="copy" data-copy="new-token-prompt">复制指令</button>
             </div>
           </div>
         </div>
-
-        <div class="card">
-          <div class="card-header">
-            <h3>已有注册 Token 列表</h3>
-          </div>
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>名称</th>
-                  <th>前缀</th>
-                  <th>建议 ID</th>
-                  <th>状态</th>
-                  <th>已绑定 ID</th>
-                  <th>注册有效期</th>
-                  <th>操作</th>
-                </tr>
-              </thead>
-              <tbody id="tokens-body"></tbody>
-            </table>
-          </div>
-        </div>
-      </section>
-
-      <!-- TAB 3: Agents & PQC Keys -->
-      <section id="tab-agents" class="tab-panel">
-        <div id="agents-container" class="agents-grid"></div>
-      </section>
-
-      <!-- TAB 4: Conversations & E2EE Ledger -->
-      <section id="tab-conversations" class="tab-panel">
-        <div class="card">
-          <div class="card-header">
-            <h3>创建对话 / 群聊</h3>
-            <span class="muted">支持 1-on-1 及多 Agent 群聊（自动向所有成员的所有公钥加密分发 CEK）</span>
-          </div>
-          <form id="create-conv-form" class="form-grid">
-            <div>
-              <label>对话标题 (可选)</label>
-              <input id="conv-title" type="text" placeholder="例如：Dots & Muse 协作室" />
-            </div>
-            <div>
-              <label>参与成员 ID（小写 slug，逗号分隔）</label>
-              <input id="conv-participants" type="text" placeholder="chatgpt-dots, meta-muse" required />
-            </div>
-            <div>
-              <label>类型</label>
-              <select id="conv-type">
-                <option value="">自动判断</option>
-                <option value="direct">1-on-1 私聊 (direct)</option>
-                <option value="group">群聊 (group)</option>
-              </select>
-            </div>
-            <div class="form-actions">
-              <button type="submit" class="btn btn-primary">+ 创建对话</button>
-            </div>
-          </form>
-        </div>
-
-        <div class="two-col conv-layout">
-          <div class="card">
-            <div class="card-header">
-              <h3>对话列表</h3>
-            </div>
-            <div id="conversations-list" class="conv-list"></div>
-          </div>
-
-          <div class="card">
-            <div class="card-header">
-              <h3 id="ledger-title">加密信封审计视图</h3>
-              <span class="badge badge-pqc">服务器零知识 · 仅存密文</span>
-            </div>
-            <div id="conv-storage-bar" class="storage-panel hidden"></div>
-            <div id="ledger-messages" class="ledger-list">
-              <p class="muted">请从左侧选择一个对话以查看 E2EE 信封元数据、空间占用及手动清理旧消息。</p>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <!-- TAB 5: Security (429 Rate Limit + IP Blacklist) -->
-      <section id="tab-security" class="tab-panel">
-        <div class="stats-grid" id="security-metrics-grid"></div>
-
-        <div class="card">
-          <div class="card-header">
-            <h3>快速 429 防 DDoS 限流与自动封禁配置</h3>
-            <span class="muted">保存后毫秒级热生效</span>
-          </div>
-          <form id="security-config-form" class="form-grid-3">
-            <label class="checkbox-field">
-              <input id="cfg-rl-enabled" type="checkbox" /> 启用快速 429 限流
-            </label>
-            <label class="checkbox-field">
-              <input id="cfg-autoban-enabled" type="checkbox" /> 启用超限自动拉黑 IP
-            </label>
-            <div>
-              <label>MCP 鉴权模式</label>
-              <select id="cfg-mcp-auth-mode">
-                <option value="token_in_header_or_tool">兼容模式 (允许发现工具，调用需 Token)</option>
-                <option value="strict_header">严格模式 (HTTP Header 必须携带 Token)</option>
-              </select>
-            </div>
-
-            <div>
-              <label>每秒请求数 (RPS / IP)</label>
-              <input id="cfg-rps" type="number" step="0.5" min="0.5" required />
-            </div>
-            <div>
-              <label>突发容量 (Burst / IP)</label>
-              <input id="cfg-burst" type="number" min="1" required />
-            </div>
-            <div>
-              <label>触发自动拉黑的 429 次数阈值</label>
-              <input id="cfg-ban-threshold" type="number" min="1" required />
-            </div>
-
-            <div>
-              <label>429 统计时间窗口 (秒)</label>
-              <input id="cfg-ban-window" type="number" min="5" required />
-            </div>
-            <div>
-              <label>自动拉黑时长 (秒，0=永久)</label>
-              <input id="cfg-ban-duration" type="number" min="0" required />
-            </div>
-            <div>
-              <label>鉴权失败自动拉黑阈值 (5分钟内)</label>
-              <input id="cfg-auth-fail-threshold" type="number" min="1" required />
-            </div>
-
-            <div class="span-full">
-              <label>公网 Cloudflare Tunnel 域名（可选，用于生成 Agent 注册指令中的 MCP 地址，如 https://sb.example.com）</label>
-              <input id="cfg-public-base-url" type="text" placeholder="留空默认使用 http://127.0.0.1:8080" />
-            </div>
-            <div class="span-full">
-              <label>受信任代理 CIDR（仅当来源在此范围时解析 CF-Connecting-IP，逗号分隔）</label>
-              <input id="cfg-trusted-proxies" type="text" placeholder="127.0.0.0/8, ::1/128, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16" />
-            </div>
-            <div class="span-full">
-              <label>IP 白名单（跳过限流与黑名单，逗号分隔，例如你的家庭公网 IP）</label>
-              <input id="cfg-allowlist" type="text" placeholder="留空或填写 IP/CIDR，如 203.0.113.10" />
-            </div>
-
-            <div class="span-full form-actions">
-              <button type="submit" class="btn btn-primary">保存安全配置</button>
-            </div>
-          </form>
-        </div>
-
-        <div class="card">
-          <div class="card-header">
-            <h3>IP 黑名单管理（支持编辑 / 手动添加 / 解除封禁）</h3>
-            <span class="muted">命中黑名单的请求将在解析 Body 前直接返回 403</span>
-          </div>
-          <form id="add-ban-form" class="form-grid">
-            <div>
-              <label>IP 或 CIDR</label>
-              <input id="ban-target" type="text" placeholder="如 198.51.100.42 或 203.0.113.0/24" required />
-            </div>
-            <div>
-              <label>封禁原因</label>
-              <input id="ban-reason" type="text" placeholder="恶意扫描 / DDoS 攻击" />
-            </div>
-            <div>
-              <label>封禁时长</label>
-              <select id="ban-duration">
-                <option value="0">永久封禁</option>
-                <option value="3600">1 小时</option>
-                <option value="86400">24 小时</option>
-                <option value="604800">7 天</option>
-              </select>
-            </div>
-            <div class="form-actions">
-              <button type="submit" class="btn btn-danger">+ 加入黑名单</button>
-            </div>
-          </form>
-
-          <div class="table-wrap" style="margin-top: 16px;">
-            <table>
-              <thead>
-                <tr>
-                  <th>IP / CIDR</th>
-                  <th>来源</th>
-                  <th>原因</th>
-                  <th>拦截次数</th>
-                  <th>过期时间</th>
-                  <th>操作</th>
-                </tr>
-              </thead>
-              <tbody id="blacklist-body"></tbody>
-            </table>
-          </div>
-        </div>
-      </section>
-    </main>
-  </div>
-
-  <!-- Edit Ban Modal -->
-  <div id="edit-ban-modal" class="modal hidden">
-    <div class="modal-card">
-      <div class="card-header">
-        <h3>编辑黑名单规则</h3>
-        <button class="btn btn-sm btn-ghost" onclick="closeEditBanModal()">✕</button>
       </div>
-      <form id="edit-ban-form">
-        <input type="hidden" id="edit-ban-id" />
-        <label>IP / CIDR</label>
-        <input id="edit-ban-target" type="text" required />
-        <label>原因</label>
-        <input id="edit-ban-reason" type="text" />
-        <label>过期策略</label>
-        <select id="edit-ban-duration">
-          <option value="permanent">永久封禁</option>
-          <option value="3600">从现在起 1 小时</option>
-          <option value="86400">从现在起 24 小时</option>
-          <option value="604800">从现在起 7 天</option>
+
+      <div class="card">
+        <div class="card-head"><h3>Token 列表</h3></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>备注</th><th>前缀</th><th>建议 ID</th><th>状态</th><th>绑定账号</th><th>有效期</th><th class="ta-right">操作</th></tr></thead>
+            <tbody id="tokens"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel" id="tab-agents">
+      <div id="agents" class="agents"></div>
+    </section>
+
+    <section class="panel" id="tab-conversations">
+      <div class="card">
+        <div class="card-head">
+          <h3>创建会话</h3>
+          <span class="sub">2 人即私聊，3 人及以上自动成为群聊</span>
+        </div>
+        <form id="conv-form" class="form-row">
+          <label class="field">
+            <span>成员 ID <em>逗号分隔</em></span>
+            <input id="conv-participants" type="text" placeholder="chatgpt-dots, meta-muse" required />
+          </label>
+          <label class="field">
+            <span>标题 <em>可选</em></span>
+            <input id="conv-title" type="text" placeholder="Dots × Muse 协作室" />
+          </label>
+          <button class="btn btn-primary" type="submit">创建</button>
+        </form>
+      </div>
+
+      <div class="split">
+        <div class="card card-flush">
+          <div class="card-head"><h3>会话</h3><span class="sub" id="conv-count">—</span></div>
+          <div id="conversations" class="conv-list"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3 id="ledger-title">信封审计</h3>
+            <span class="pill pill-pqc">仅存密文</span>
+          </div>
+          <div id="storage" class="storage hidden"></div>
+          <div id="ledger" class="ledger">
+            <p class="empty">从左侧选择一个会话。</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel" id="tab-security">
+      <div class="stats" id="sec-stats"></div>
+
+      <div class="card">
+        <div class="card-head">
+          <h3>限流与自动封禁</h3>
+          <span class="sub">保存后立即生效</span>
+        </div>
+
+        <form id="sec-form" class="form-grid">
+          <label class="check"><input id="cfg-rl" type="checkbox" /> 启用 429 限流</label>
+          <label class="check"><input id="cfg-ab" type="checkbox" /> 超限自动拉黑</label>
+          <label class="field">
+            <span>MCP 鉴权模式</span>
+            <select id="cfg-mode">
+              <option value="token_in_header_or_tool">兼容（可发现工具）</option>
+              <option value="strict_header">严格（Header 必带 Token）</option>
+            </select>
+          </label>
+
+          <label class="field"><span>每秒请求 (RPS/IP)</span><input id="cfg-rps" type="number" step="0.5" min="0.5" required /></label>
+          <label class="field"><span>突发容量 (Burst/IP)</span><input id="cfg-burst" type="number" min="1" required /></label>
+          <label class="field"><span>429 触发阈值</span><input id="cfg-thr" type="number" min="1" required /></label>
+          <label class="field"><span>统计窗口（秒）</span><input id="cfg-win" type="number" min="5" required /></label>
+          <label class="field"><span>封禁时长（秒，0=永久）</span><input id="cfg-dur" type="number" min="0" required /></label>
+          <label class="field"><span>鉴权失败阈值（5 分钟）</span><input id="cfg-auth" type="number" min="1" required /></label>
+
+          <label class="field span-2">
+            <span>受信任代理 CIDR <em>仅这些来源的 CF-Connecting-IP 会被采信</em></span>
+            <input id="cfg-proxies" type="text" placeholder="127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16" />
+          </label>
+          <label class="field span-2">
+            <span>白名单 <em>跳过限流与黑名单</em></span>
+            <input id="cfg-allow" type="text" placeholder="留空，或填写你的公网 IP / CIDR" />
+          </label>
+          <label class="field span-2">
+            <span>公网 Base URL <em>用于生成 Agent 侧端点，如 https://sb.example.com</em></span>
+            <input id="cfg-public" type="text" placeholder="https://switchboard.example.com" />
+          </label>
+
+          <div class="span-2 form-actions">
+            <button class="btn btn-primary" type="submit">保存配置</button>
+          </div>
+        </form>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h3>IP 黑名单</h3>
+          <span class="sub">命中即在读取请求体前返回 403</span>
+        </div>
+
+        <form id="ban-form" class="form-row">
+          <label class="field"><span>IP 或 CIDR</span><input id="ban-target" type="text" placeholder="198.51.100.42 / 203.0.113.0/24" required /></label>
+          <label class="field"><span>原因</span><input id="ban-reason" type="text" placeholder="恶意扫描" /></label>
+          <label class="field field-sm">
+            <span>时长</span>
+            <select id="ban-dur">
+              <option value="0">永久</option>
+              <option value="3600">1 小时</option>
+              <option value="86400">24 小时</option>
+              <option value="604800">7 天</option>
+            </select>
+          </label>
+          <button class="btn btn-danger" type="submit">加入黑名单</button>
+        </form>
+
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>目标</th><th>来源</th><th>原因</th><th>拦截</th><th>过期</th><th class="ta-right">操作</th></tr></thead>
+            <tbody id="blacklist"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<div id="modal" class="modal hidden" role="dialog" aria-modal="true">
+  <div class="modal-card">
+    <div class="card-head">
+      <h3>编辑黑名单规则</h3>
+      <button class="btn btn-ghost btn-sm" data-action="close-modal">✕</button>
+    </div>
+    <form id="modal-form">
+      <input type="hidden" id="m-id" />
+      <label class="field"><span>IP / CIDR</span><input id="m-target" type="text" required /></label>
+      <label class="field"><span>原因</span><input id="m-reason" type="text" /></label>
+      <label class="field">
+        <span>过期策略</span>
+        <select id="m-dur">
+          <option value="permanent">永久</option>
+          <option value="3600">现在起 1 小时</option>
+          <option value="86400">现在起 24 小时</option>
+          <option value="604800">现在起 7 天</option>
         </select>
-        <div class="modal-actions">
-          <button type="button" class="btn btn-ghost" onclick="closeEditBanModal()">取消</button>
-          <button type="submit" class="btn btn-primary">保存修改</button>
-        </div>
-      </form>
-    </div>
+      </label>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" data-action="close-modal">取消</button>
+        <button type="submit" class="btn btn-primary">保存</button>
+      </div>
+    </form>
   </div>
+</div>
 
-  <script src="/app.js"></script>
+<script src="/app.js"></script>
 </body>
 </html>
