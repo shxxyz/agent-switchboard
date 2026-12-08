@@ -23,7 +23,7 @@ run: build
 	./$(BINARY) server --public-addr 127.0.0.1:8080 --admin-addr 127.0.0.1:8081 --data-dir ./data
 
 docker:
-	docker compose up -d --build
+	docker compose up -d --pull always
 
 clean:
 	rm -rf bin

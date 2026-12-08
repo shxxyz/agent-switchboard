@@ -1,9 +1,6 @@
 services:
   switchboard:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    image: agent-switchboard:latest
+    image: ghcr.io/shxxyz/agent-switchboard:latest
     container_name: agent-switchboard
     restart: unless-stopped
     ports:

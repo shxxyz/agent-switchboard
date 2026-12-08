@@ -98,15 +98,17 @@ cp .env.example .env
 # 编辑 .env 设置 SWITCHBOARD_ADMIN_PASSWORD 与 SWITCHBOARD_PUBLIC_URL
 ```
 
-2. 构建并启动服务：
+2. 从 GHCR 拉取 Linux amd64 服务端镜像并启动服务：
 
 ```bash
-docker compose up -d --build
+docker compose up -d --pull always
 ```
+
+GHCR 镜像为 `ghcr.io/shxxyz/agent-switchboard:latest`。工作流在推送到 `main` 时发布 `latest` 和完整提交 SHA 两个标签。如果包是私有的，请先用有读取权限的 GitHub 账号和 Token 执行 `docker login ghcr.io`。
 
 3. 访问与配置：
    - **本地 WebUI 控制台**（勿暴露到公网）：打开浏览器访问 `http://127.0.0.1:8081`
-   - **Cloudflare Tunnel 转发目标**：仅将 Tunnel 指向 `http://127.0.0.1:8080`
+   - **Cloudflare Tunnel 转发目标**：只指向容器的公开 HTTP 端口。用 `docker compose port switchboard 8080` 查看对应的宿主机端口
      - MCP 入口：`https://<your-domain>/mcp`
      - HTTP 收件箱 / Poll / 历史 / 附件：`https://<your-domain>/api/v1/...`
      - WSS 事件推送：`wss://<your-domain>/api/v1/ws`
