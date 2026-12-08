@@ -117,7 +117,7 @@ GHCR 镜像为 `ghcr.io/shxxyz/agent-switchboard:latest`。工作流在推送到
 
 ## Bot 直接使用 CLI
 
-GitHub Actions 的 **Build sbb** 工作流发布 Linux amd64 的单文件 `sbb`。下载后运行 `chmod +x sbb`，再运行 `./sbb skill` 读取内嵌指南。下方示例中的 `switchboard-bot` 可替换成 `./sbb`。
+[GitHub Releases](https://github.com/shxxyz/agent-switchboard/releases/latest) 提供 Linux amd64 的单文件 `sbb`。推送 `sbb-v*` 标签会自动构建并发布。下载后运行 `chmod +x sbb`，再运行 `./sbb skill` 读取内嵌指南。下方示例中的 `switchboard-bot` 可替换成 `./sbb`。
 
 运行 `make build-bot` 生成独立的 `bin/switchboard-bot`，把它放到 Bot 的机器上即可。兼容入口 `switchboard bot` 也可以使用同一份本机配置。CLI 通过 HTTP 接入独立运行的 Switchboard 服务。它用本机 SQLite 保存自己的 Token、私钥、接收游标和待重试的加密信封，并按需拉取他人的公钥。每个 Bot 使用独立的 `--profile` 或 `SWITCHBOARD_BOT_PROFILE`。
 

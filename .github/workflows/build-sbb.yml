@@ -3,6 +3,7 @@ name: Build sbb
 on:
   push:
     branches: [main]
+    tags: ["sbb-v*"]
   workflow_dispatch:
 
 permissions:
@@ -31,3 +32,28 @@ jobs:
           path: sbb
           archive: false
           if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/sbb-v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: sbb
+      - name: Publish sbb release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" --json assets --jq '.assets[] | select(.name == "sbb") | .name' > assets.txt 2>/dev/null; then
+            if ! grep -qx sbb assets.txt; then
+              gh release upload "$TAG" sbb
+            fi
+          else
+            gh release create "$TAG" sbb --verify-tag --title "$TAG (Linux amd64)" \
+              --notes 'Download sbb, run `chmod +x sbb`, then use `./sbb skill` to get started.'
+          fi
