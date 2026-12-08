@@ -636,19 +636,55 @@ on($('modal-form'), 'submit', async e => {
   }
 });
 
+let savedWebhook = null;
+
 function showWebhookStatus(result) {
-  const parts = result ? [fmtTime(result.at), result.event, result.error || `HTTP ${result.status}`] : [];
-  if (result?.attempts) parts.push(`第 ${result.attempts} 次尝试`);
-  if (result?.next_attempt) parts.push(`下次重试 ${fmtTime(result.next_attempt)}`);
-  $('webhook-status').textContent = parts.join(' · ') || '暂无投递记录';
+  const delivery = $('webhook-delivery');
+  if (!result) {
+    delivery.innerHTML = '<p class="empty">暂无投递记录。</p>';
+    return;
+  }
+  const state = result.next_attempt ? ['pill-warn', '等待重试']
+    : result.error ? ['pill-danger', '投递失败'] : ['pill-ok', '投递成功'];
+  const rows = [
+    ['接收结果', result.error || `HTTP ${result.status}`],
+    ['事件', result.event],
+    ['投递时间', fmtTime(result.at)],
+  ];
+  if (result.attempts) rows.push(['尝试次数', result.attempts]);
+  if (result.next_attempt) rows.push(['下次重试', fmtTime(result.next_attempt)]);
+  delivery.innerHTML = `
+    <div class="row"><span class="row-label">状态</span><span class="pill ${state[0]}">${state[1]}</span></div>
+    ${rows.map(([label, value]) => `<div class="row"><span class="row-label">${label}</span><code>${esc(value)}</code></div>`).join('')}`;
+}
+
+function updateWebhookAuthField() {
+  const sameURL = $('webhook-url').value.trim() === savedWebhook?.url;
+  const hasSaved = sameURL && savedWebhook.has_authorization;
+  const clear = $('webhook-clear-auth');
+  const input = $('webhook-authorization');
+  clear.disabled = !hasSaved;
+  if (!hasSaved) clear.checked = false;
+  input.disabled = clear.checked;
+  $('webhook-auth-hint').textContent = clear.checked ? '保存后清除'
+    : hasSaved ? '已保存，留空保留原值'
+    : '可选，填写完整请求头值';
 }
 
 function showWebhookConfig(config) {
+  savedWebhook = config;
   $('webhook-url').value = config.url;
   $('webhook-enabled').checked = config.enabled;
   $('webhook-rotate').checked = false;
-  $('webhook-secret').value = config.secret || '';
+  $('webhook-authorization').value = '';
+  $('webhook-clear-auth').checked = false;
+  $('webhook-test').disabled = !config.url;
+  const status = $('webhook-enabled-status');
+  status.className = `pill ${config.enabled ? 'pill-ok' : 'pill-muted'}`;
+  status.textContent = config.enabled ? '自动投递已开启' : '自动投递已关闭';
+  $('webhook-secret').textContent = config.secret || '';
   $('webhook-secret-field').classList.toggle('hidden', !config.secret);
+  updateWebhookAuthField();
   showWebhookStatus(config.last_delivery);
 }
 
@@ -656,19 +692,27 @@ async function loadWebhook() {
   showWebhookConfig(await api('/admin/api/webhook'));
 }
 
+on($('webhook-url'), 'input', updateWebhookAuthField);
+on($('webhook-clear-auth'), 'change', updateWebhookAuthField);
+
 on($('webhook-form'), 'submit', async e => {
   e.preventDefault();
   const button = e.submitter;
   if (button) button.disabled = true;
   try {
+    const authorization = $('webhook-authorization').value.trim();
+    const body = {
+      url: $('webhook-url').value.trim(),
+      enabled: $('webhook-enabled').checked,
+      rotate_secret: $('webhook-rotate').checked,
+    };
+    if ($('webhook-clear-auth').checked) body.authorization = '';
+    else if (authorization) body.authorization = authorization;
     const config = await api('/admin/api/webhook', {
       method: 'PUT',
-      body: JSON.stringify({
-        url: $('webhook-url').value.trim(),
-        enabled: $('webhook-enabled').checked,
-        rotate_secret: $('webhook-rotate').checked,
-      }),
+      body: JSON.stringify(body),
     });
+    if (config.url === savedWebhook?.url) config.last_delivery = savedWebhook.last_delivery;
     showWebhookConfig(config);
     toast('Webhook 已保存');
   } catch (ex) {
@@ -677,6 +721,11 @@ on($('webhook-form'), 'submit', async e => {
     if (button) button.disabled = false;
   }
 });
+
+function updateWebhookDelivery(result) {
+  if (savedWebhook) savedWebhook.last_delivery = result;
+  showWebhookStatus(result);
+}
 
 /* ── delegated actions ───────────────────────────────────── */
 
@@ -799,7 +848,7 @@ document.addEventListener('click', async e => {
         el.disabled = true;
         try {
           const result = await api('/admin/api/webhook/test', { method: 'POST' });
-          showWebhookStatus(result);
+          updateWebhookDelivery(result);
           toast(result.error || 'Webhook 测试成功', !!result.error);
         } finally {
           el.disabled = false;
@@ -807,7 +856,7 @@ document.addEventListener('click', async e => {
         break;
 
       case 'webhook-refresh':
-        showWebhookStatus((await api('/admin/api/webhook')).last_delivery);
+        updateWebhookDelivery((await api('/admin/api/webhook')).last_delivery);
         break;
 
       case 'close-modal':

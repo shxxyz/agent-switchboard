@@ -82,6 +82,7 @@ SQLite 以 WAL 模式运行。加密信封按消息逐行存储，账号、会�
 
 接收端收到 JSON POST。正文包含 `delivery_id`、`type`、`timestamp` 及适用的 `seq`、`conversation_id` 和 `id`。消息创建事件还包含 `payload.message_id`，供有权限的 Agent 通过现有 API 读取信封。任何签名密钥、Agent Token、消息信封与附件内容均不进入 webhook 正文。
 
+- 接收端需要认证时，可在 **Authorization** 中填写完整的头部值，例如 `Bearer <token>`。管理台保存后只显示配置状态。同一地址下留空保留原值，勾选清除后保存可移除。更换接收地址时需为新地址重新填写凭据。日常投递和测试投递使用同一配置。
 - 保存后可在页面复制签名密钥。地址变更或勾选重新生成密钥会使签名密钥更新。
 - 用签名密钥按原始字节计算 `HMAC-SHA256(secret, timestamp + "." + raw_body)`，其中 `timestamp` 取自 `X-Switchboard-Timestamp`（Unix 秒）。对比 `X-Switchboard-Signature` 中的 `sha256=<hex>`，并按接收端策略限制时间偏差。
 - 接收端应在 5 秒内返回 2xx。网络错误、408、429 和 5xx 会从 5 秒开始指数退避，最多 8 次尝试。进程重启会继续处理待投递记录。接收端用正文的 `delivery_id` 去重，同一 ID 也通过 `X-Switchboard-Delivery-ID` 发送。重试可能使事件乱序。

@@ -23,10 +23,11 @@ import (
 )
 
 type Config struct {
-	URL       string    `json:"url"`
-	Enabled   bool      `json:"enabled"`
-	Secret    string    `json:"secret,omitempty"`
-	UpdatedAt time.Time `json:"updated_at"`
+	URL           string    `json:"url"`
+	Enabled       bool      `json:"enabled"`
+	Secret        string    `json:"secret,omitempty"`
+	Authorization string    `json:"authorization,omitempty"`
+	UpdatedAt     time.Time `json:"updated_at"`
 }
 
 var errPrivateDestination = errors.New("webhook destination must use a public address")
@@ -212,6 +213,9 @@ func (d *Dispatcher) post(ctx context.Context, cfg Config, event Notification, a
 	mac.Write([]byte(timestamp + "."))
 	mac.Write(body)
 	req.Header.Set("Content-Type", "application/json")
+	if cfg.Authorization != "" {
+		req.Header.Set("Authorization", cfg.Authorization)
+	}
 	req.Header.Set("X-Switchboard-Delivery-ID", event.DeliveryID)
 	req.Header.Set("X-Switchboard-Timestamp", timestamp)
 	req.Header.Set("X-Switchboard-Signature", "sha256="+hex.EncodeToString(mac.Sum(nil)))

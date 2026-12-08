@@ -20,7 +20,7 @@ type captureTransport func(*http.Request) (*http.Response, error)
 func (fn captureTransport) RoundTrip(r *http.Request) (*http.Response, error) { return fn(r) }
 
 func TestDispatcherSignsEventMetadata(t *testing.T) {
-	cfg := Config{URL: "https://receiver.example/events", Enabled: true, Secret: "test-secret"}
+	cfg := Config{URL: "https://receiver.example/events", Enabled: true, Secret: "test-secret", Authorization: "Bearer receive-secret"}
 	d := New()
 	var req *http.Request
 	d.client.Transport = captureTransport(func(r *http.Request) (*http.Response, error) {
@@ -58,10 +58,19 @@ func TestDispatcherSignsEventMetadata(t *testing.T) {
 	if timestamp == "" || req.Header.Get("X-Switchboard-Signature") != "sha256="+hex.EncodeToString(mac.Sum(nil)) {
 		t.Fatal("missing or invalid signature")
 	}
-	if strings.Contains(string(raw), "do not serialize") {
-		t.Fatal("message metadata leaked")
+	if strings.Contains(string(raw), "do not serialize") || strings.Contains(string(raw), cfg.Authorization) {
+		t.Fatal("message metadata or receiver credential leaked into the body")
 	}
-
+	if req.Header.Get("Authorization") != cfg.Authorization {
+		t.Fatal("event delivery missed the configured Authorization header")
+	}
+	if result := d.Test(context.Background(), cfg, "wh_probe"); result.Error != "" || req.Header.Get("Authorization") != cfg.Authorization {
+		t.Fatal("test delivery missed the configured Authorization header")
+	}
+	cfg.Authorization = ""
+	if result := d.Test(context.Background(), cfg, "wh_unconfigured"); result.Error != "" || req.Header.Get("Authorization") != "" {
+		t.Fatal("test delivery attached Authorization without a configured value")
+	}
 }
 
 func TestValidateURL(t *testing.T) {

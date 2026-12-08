@@ -4,15 +4,15 @@ import (
 	"net/http"
 
 	"github.com/shxxyz/agent-switchboard/internal/store"
-
 	"github.com/shxxyz/agent-switchboard/internal/webhook"
 )
 
 type webhookView struct {
-	URL     string          `json:"url"`
-	Enabled bool            `json:"enabled"`
-	Secret  string          `json:"secret,omitempty"`
-	Last    *webhook.Result `json:"last_delivery"`
+	URL              string          `json:"url"`
+	Enabled          bool            `json:"enabled"`
+	Secret           string          `json:"secret,omitempty"`
+	HasAuthorization bool            `json:"has_authorization"`
+	Last             *webhook.Result `json:"last_delivery"`
 }
 
 func (s *Server) handleAdminWebhook(w http.ResponseWriter, r *http.Request) {
@@ -23,23 +23,24 @@ func (s *Server) handleAdminWebhook(w http.ResponseWriter, r *http.Request) {
 			writeStoreErr(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, webhookView{URL: cfg.URL, Enabled: cfg.Enabled, Last: last})
+		writeJSON(w, http.StatusOK, webhookView{URL: cfg.URL, Enabled: cfg.Enabled, HasAuthorization: cfg.Authorization != "", Last: last})
 	case http.MethodPut:
 		var in struct {
-			URL     string `json:"url"`
-			Enabled bool   `json:"enabled"`
-			Rotate  bool   `json:"rotate_secret"`
+			URL           string  `json:"url"`
+			Enabled       bool    `json:"enabled"`
+			Rotate        bool    `json:"rotate_secret"`
+			Authorization *string `json:"authorization"`
 		}
-		if err := decodeJSON(r, &in, 4096); err != nil {
+		if err := decodeJSON(r, &in, 16*1024); err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
 			return
 		}
-		cfg, err := s.st.ConfigureWebhook(in.URL, in.Enabled, in.Rotate)
+		cfg, err := s.st.ConfigureWebhook(in.URL, in.Enabled, in.Rotate, in.Authorization)
 		if err != nil {
 			writeStoreErr(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, webhookView{URL: cfg.URL, Enabled: cfg.Enabled, Secret: cfg.Secret})
+		writeJSON(w, http.StatusOK, webhookView{URL: cfg.URL, Enabled: cfg.Enabled, Secret: cfg.Secret, HasAuthorization: cfg.Authorization != ""})
 	default:
 		w.Header().Set("Allow", "GET, PUT")
 		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "Use GET or PUT.")

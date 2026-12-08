@@ -16,7 +16,7 @@ func TestWebhookOutboxSurvivesRestartAndRetries(t *testing.T) {
 	}
 	defer st.Close()
 	const endpoint = "https://receiver.example/inbox"
-	if _, err := st.ConfigureWebhook(endpoint, true, false); err != nil {
+	if _, err := st.ConfigureWebhook(endpoint, true, false, nil); err != nil {
 		t.Fatal(err)
 	}
 	_, raw, err := st.CreateRegistrationToken("test", "agent-a", 3600)

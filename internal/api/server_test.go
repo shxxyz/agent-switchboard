@@ -287,7 +287,7 @@ func TestFullSwitchboard_DualPort_MCP_PQC_Images_History_WSS_And_DDoS(t *testing
 		t.Fatalf("expected message.created WS push, err=%v body=%s", err, string(pushBytes))
 	}
 
-	if _, err := st.ConfigureWebhook("https://receiver.example/events", true, false); err != nil {
+	if _, err := st.ConfigureWebhook("https://receiver.example/events", true, false, nil); err != nil {
 		t.Fatal(err)
 	}
 	command, err := json.Marshal(map[string]any{"action": "mark_read", "conversation_id": convID})

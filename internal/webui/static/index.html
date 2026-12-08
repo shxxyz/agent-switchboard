@@ -291,24 +291,52 @@
     </section>
     <section class="panel" id="tab-webhook">
       <div class="card">
+        <div class="card-head">
+          <h3>接收端配置</h3>
+          <span class="pill pill-muted" id="webhook-enabled-status">未加载</span>
+        </div>
+
         <form id="webhook-form" class="form-grid">
           <label class="field span-2">
             <span>接收地址</span>
             <input id="webhook-url" type="url" maxlength="2048" placeholder="https://example.com/switchboard-events" />
           </label>
-          <label class="check"><input id="webhook-enabled" type="checkbox" /> 推送实时事件元数据</label>
+          <label class="field span-2">
+            <span>Authorization <em id="webhook-auth-hint">可选，填写完整请求头值</em></span>
+            <input id="webhook-authorization" type="password" maxlength="4096" autocomplete="new-password"
+                   placeholder="Bearer …" aria-describedby="webhook-auth-hint" />
+          </label>
+          <label class="check"><input id="webhook-enabled" type="checkbox" /> 自动投递事件</label>
+          <label class="check"><input id="webhook-clear-auth" type="checkbox" disabled /> 清除已保存的 Authorization</label>
           <label class="check"><input id="webhook-rotate" type="checkbox" /> 重新生成签名密钥</label>
+
           <div class="span-2 form-actions">
             <button class="btn btn-primary" type="submit">保存配置</button>
-            <button class="btn" type="button" data-action="webhook-test">发送测试事件</button>
-            <button class="btn btn-ghost" type="button" data-action="webhook-refresh">刷新投递状态</button>
           </div>
-          <label id="webhook-secret-field" class="field span-2 hidden">
-            <span>签名密钥</span>
-            <input id="webhook-secret" type="text" readonly autocomplete="off" />
-          </label>
-          <p id="webhook-status" class="span-2 sub" role="status"></p>
+
+          <div id="webhook-secret-field" class="span-2 secret hidden">
+            <div class="secret-body">
+              <div class="secret-row">
+                <span class="secret-label">签名密钥</span>
+                <code id="webhook-secret" class="secret-value"></code>
+                <button class="btn btn-ghost btn-sm" type="button" data-action="copy" data-copy="webhook-secret">复制</button>
+              </div>
+            </div>
+          </div>
         </form>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h3>最近一次投递</h3>
+          <div>
+            <button class="btn btn-ghost btn-sm" type="button" data-action="webhook-refresh">刷新</button>
+            <button class="btn btn-sm" id="webhook-test" type="button" data-action="webhook-test" disabled>发送测试事件</button>
+          </div>
+        </div>
+        <div class="list" id="webhook-delivery" role="status">
+          <p class="empty">暂无投递记录。</p>
+        </div>
       </div>
     </section>
   </main>

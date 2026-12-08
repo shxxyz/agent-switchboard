@@ -18,7 +18,7 @@ func (s *Store) WebhookConfig() webhook.Config {
 	return s.state.Webhook
 }
 
-func (s *Store) ConfigureWebhook(rawURL string, enabled, rotate bool) (webhook.Config, error) {
+func (s *Store) ConfigureWebhook(rawURL string, enabled, rotate bool, authorization *string) (webhook.Config, error) {
 	rawURL = strings.TrimSpace(rawURL)
 	if len(rawURL) > 2048 {
 		return webhook.Config{}, fmt.Errorf("%w: webhook URL is too long", ErrInvalidArgument)
@@ -28,11 +28,28 @@ func (s *Store) ConfigureWebhook(rawURL string, enabled, rotate bool) (webhook.C
 			return webhook.Config{}, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
 		}
 	}
+	var header string
+	if authorization != nil {
+		raw := *authorization
+		if len(raw) > 4096 || strings.IndexFunc(raw, func(r rune) bool { return r < ' ' || r > '~' }) >= 0 {
+			return webhook.Config{}, fmt.Errorf("%w: Authorization must be a single line of up to 4096 printable ASCII characters", ErrInvalidArgument)
+		}
+		header = strings.TrimSpace(raw)
+		if header != "" && rawURL == "" {
+			return webhook.Config{}, fmt.Errorf("%w: set a webhook URL before adding Authorization", ErrInvalidArgument)
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	current := s.state.Webhook
 	cfg := webhook.Config{URL: rawURL, Enabled: enabled}
 	if rawURL != "" {
+		if current.URL == rawURL {
+			cfg.Authorization = current.Authorization
+		}
+		if authorization != nil {
+			cfg.Authorization = header
+		}
 		cfg.Secret = current.Secret
 		if rotate || cfg.Secret == "" || current.URL != rawURL {
 			cfg.Secret = RandomToken("sb_wh_", 32)
