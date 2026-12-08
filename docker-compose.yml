@@ -9,14 +9,15 @@ services:
     ports:
       # Port 8080: Public MCP / Agent HTTP API / WSS / Binary Attachments
       # -> Point Cloudflare Tunnel ONLY to http://127.0.0.1:8080
-      - "127.0.0.1:8080:8080"
+      - "8080:8080"
       # Port 8081: Private WebUI & Admin API (NEVER expose to Cloudflare Tunnel)
       # -> Open http://127.0.0.1:8081 in your local browser
-      - "127.0.0.1:8081:8081"
+      - "8081:8081"
     environment:
       SWITCHBOARD_PUBLIC_ADDR: ":8080"
       SWITCHBOARD_ADMIN_ADDR: ":8081"
       SWITCHBOARD_DATA_DIR: "/data"
+      SWITCHBOARD_DISABLE_MCP: "${SWITCHBOARD_DISABLE_MCP:-false}"
       # Optional: your Cloudflare Tunnel public URL (used in WebUI copyable Agent Prompts)
       SWITCHBOARD_PUBLIC_URL: "${SWITCHBOARD_PUBLIC_URL:-}"
       # Set a strong admin password in .env (if left empty, a random one is generated on first boot)

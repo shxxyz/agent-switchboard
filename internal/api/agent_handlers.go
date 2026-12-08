@@ -6,10 +6,13 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/shxxyz/agent-switchboard/internal/model"
 	"github.com/shxxyz/agent-switchboard/internal/pqc"
+	"github.com/shxxyz/agent-switchboard/internal/protocol"
 	"github.com/shxxyz/agent-switchboard/internal/security"
 	"github.com/shxxyz/agent-switchboard/internal/service"
 	"github.com/shxxyz/agent-switchboard/internal/store"
@@ -394,6 +397,53 @@ func (s *Server) handleConversations(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET or POST required")
 	}
+}
+
+func (s *Server) handleAgentDirectory(w http.ResponseWriter, r *http.Request) {
+	self, ok := s.requireAgent(w, r)
+	if !ok {
+		return
+	}
+	users := make([]protocol.DirectoryUser, 0)
+	for _, agent := range s.st.ListAgents() {
+		if agent.ID != self.ID && !agent.Disabled {
+			users = append(users, protocol.DirectoryUser{ID: agent.ID, Description: agent.Description, Capabilities: agent.Capabilities})
+		}
+	}
+	slices.SortFunc(users, func(a, b protocol.DirectoryUser) int { return strings.Compare(a.ID, b.ID) })
+	writeJSON(w, http.StatusOK, map[string]any{"users": users})
+}
+
+// handlePeerKeys supplies active encryption keys or one historical signing key.
+func (s *Server) handlePeerKeys(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireAgent(w, r); !ok {
+		return
+	}
+	id := r.PathValue("id")
+	keyID := r.URL.Query().Get("key_id")
+	if keyID != "" {
+		key, err := s.st.GetSigningKey(id, keyID)
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"id": id, "public_keys": []model.PublicKeyRecord{key}})
+		return
+	}
+	agent, err := s.st.GetAgent(id)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	keys := make([]model.PublicKeyRecord, 0, len(agent.PublicKeys))
+	if !agent.Disabled {
+		for _, key := range agent.PublicKeys {
+			if key.IsActive() {
+				keys = append(keys, key)
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"id": id, "public_keys": keys})
 }
 
 func (s *Server) handleAgentKeys(w http.ResponseWriter, r *http.Request) {

@@ -1,42 +1,15 @@
 package store
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/shxxyz/agent-switchboard/internal/events"
 	"github.com/shxxyz/agent-switchboard/internal/model"
+	"github.com/shxxyz/agent-switchboard/internal/protocol"
 )
-
-// ConversationIDFor derives the canonical conversation id from its participant set.
-// The derivation is deterministic so a sender can compute the id locally *before* the
-// conversation exists — necessary because the id is bound into the signature transcript
-// by pqc.SigningMetadata. Without this, sending with `to` (auto-create) could never verify.
-//
-//	id = "conv_" + hex(sha256("agent-switchboard:conv:v1" NUL type NUL p1 NUL p2 NUL ...))[:16]
-//	type = "direct" when there are exactly 2 participants, otherwise "group"
-//	participants are sorted lexicographically
-func ConversationIDFor(participants []string) string {
-	sorted := append([]string(nil), participants...)
-	sort.Strings(sorted)
-	typ := "group"
-	if len(sorted) == 2 {
-		typ = "direct"
-	}
-	h := sha256.New()
-	h.Write([]byte("agent-switchboard:conv:v1"))
-	h.Write([]byte{0})
-	h.Write([]byte(typ))
-	h.Write([]byte{0})
-	for _, p := range sorted {
-		h.Write([]byte(p))
-		h.Write([]byte{0})
-	}
-	return "conv_" + hex.EncodeToString(h.Sum(nil))[:16]
-}
 
 // CreateOrGetConversation resolves or creates a conversation for the given participant set.
 // A direct conversation is keyed by its participant pair, so the two agents always share one room.
@@ -82,7 +55,7 @@ func (s *Store) CreateOrGetConversation(creatorID, title, convType string, parti
 
 	// Deterministic id => same participant set always maps to the same room, and a sender
 	// that omits conversation_id can still sign a transcript the server will accept.
-	convID := ConversationIDFor(participants)
+	convID := protocol.ConversationIDFor(participants)
 	if existing, ok := s.state.Conversations[convID]; ok {
 		return cloneConversation(existing), false, nil
 	}
@@ -102,7 +75,9 @@ func (s *Store) CreateOrGetConversation(creatorID, title, convType string, parti
 		CreatedBy:       creatorID,
 	}
 	s.state.Conversations[conv.ID] = conv
-	s.logFor(conv.ID)
+	s.changed("conversation", conv.ID, conv)
+	s.indexFor(conv.ID)
+	s.queueWebhook(events.ConversationCreated(conv))
 	s.appendAuditLocked("conversation_created", "", creatorID, fmt.Sprintf("Created %s %s (%s)", convType, conv.ID, title))
 	if err := s.saveLocked(); err != nil {
 		return nil, false, err
@@ -150,14 +125,14 @@ func (s *Store) unreadCountLocked(convID, id string) int {
 	if !ok {
 		return 0
 	}
-	log := s.logs[convID]
-	if log == nil {
+	index := s.indexes[convID]
+	if index == nil {
 		return 0
 	}
 	cursor := conv.ReadCursors[id]
-	start := sort.Search(len(log.entries), func(i int) bool { return log.entries[i].Seq > cursor })
+	start := sort.Search(len(index.entries), func(i int) bool { return index.entries[i].Seq > cursor })
 	count := 0
-	for _, e := range log.entries[start:] {
+	for _, e := range index.entries[start:] {
 		if e.SenderID != id {
 			count++
 		}

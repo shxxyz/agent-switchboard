@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/shxxyz/agent-switchboard/internal/events"
 	"github.com/shxxyz/agent-switchboard/internal/pqc"
 	"github.com/shxxyz/agent-switchboard/internal/security"
 	"github.com/shxxyz/agent-switchboard/internal/store"
@@ -29,7 +30,7 @@ func TestFullSwitchboard_DualPort_MCP_PQC_Images_History_WSS_And_DDoS(t *testing
 		t.Fatal(err)
 	}
 
-	srv := NewServer(st, adminAuth, "https://switchboard.example.com")
+	srv := NewServer(st, adminAuth, ServerOptions{PublicBaseURL: "https://switchboard.example.com"})
 	publicTS := httptest.NewServer(srv.PublicHandler())
 	defer publicTS.Close()
 	adminTS := httptest.NewServer(srv.AdminHandler())
@@ -85,7 +86,7 @@ func TestFullSwitchboard_DualPort_MCP_PQC_Images_History_WSS_And_DDoS(t *testing
 	dotsTok := createToken("ChatGPT Dots", "chatgpt-dots")
 	museTok := createToken("Meta Muse", "meta-muse")
 
-	callMCP := func(token, method string, params any) map[string]any {
+	callMCP := func(token, method string, params any, formats ...string) map[string]any {
 		payload, _ := json.Marshal(map[string]any{
 			"jsonrpc": "2.0",
 			"id":      1,
@@ -94,6 +95,9 @@ func TestFullSwitchboard_DualPort_MCP_PQC_Images_History_WSS_And_DDoS(t *testing
 		})
 		req, _ := http.NewRequest(http.MethodPost, publicTS.URL+"/mcp", bytes.NewReader(payload))
 		req.Header.Set("Content-Type", "application/json")
+		if len(formats) > 0 {
+			req.Header.Set("X-Switchboard-MCP-Result", formats[0])
+		}
 		if token != "" {
 			req.Header.Set("Authorization", "Bearer "+token)
 		}
@@ -283,6 +287,33 @@ func TestFullSwitchboard_DualPort_MCP_PQC_Images_History_WSS_And_DDoS(t *testing
 		t.Fatalf("expected message.created WS push, err=%v body=%s", err, string(pushBytes))
 	}
 
+	if _, err := st.ConfigureWebhook("https://receiver.example/events", true, false); err != nil {
+		t.Fatal(err)
+	}
+	command, err := json.Marshal(map[string]any{"action": "mark_read", "conversation_id": convID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := wsConn.WriteText(command); err != nil {
+		t.Fatal(err)
+	}
+	_, rawReceipt, err := wsConn.ReadMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var receipt events.Event
+	if err := json.Unmarshal(rawReceipt, &receipt); err != nil {
+		t.Fatal(err)
+	}
+	if receipt.Type != "message.read" || receipt.ID != "meta-muse" || receipt.ConversationID != convID ||
+		receipt.Seq != int64(sendOut["seq"].(float64)) {
+		t.Fatalf("unexpected WebSocket receipt: %s", rawReceipt)
+	}
+	job, _, err := st.NextWebhook(time.Now().UTC())
+	if err != nil || job.Type != receipt.Type || job.ConversationID != receipt.ConversationID || job.Seq != receipt.Seq {
+		t.Fatalf("WebSocket receipt did not reach the outbox: %+v, %v", job, err)
+	}
+
 	dlReq, _ := http.NewRequest(http.MethodGet, publicTS.URL+"/api/v1/attachments/att_screenshot_1", nil)
 	dlReq.Header.Set("Authorization", "Bearer "+museTok)
 	dlResp, err := client.Do(dlReq)
@@ -352,6 +383,16 @@ func TestFullSwitchboard_DualPort_MCP_PQC_Images_History_WSS_And_DDoS(t *testing
 		}
 		env, _ := pqc.SealEnvelope([]byte("msg"), []byte(convID), targets, sk, pqc.SigningMetadata{ConversationID: convID, SenderID: sender})
 		callTool(tok, "send_message", map[string]any{"conversation_id": convID, "envelope": env})
+	}
+
+	historyParams := map[string]any{"name": "get_history", "arguments": map[string]any{"conversation_id": convID, "limit": 1}}
+	compact := callMCP(dotsTok, "tools/call", historyParams)["result"].(map[string]any)
+	if text := compact["content"].([]any)[0].(map[string]any)["text"].(string); strings.Contains(text, "ciphertext") || compact["structuredContent"] == nil {
+		t.Fatal("compact MCP response repeated the encrypted envelope")
+	}
+	legacy := callMCP(dotsTok, "tools/call", historyParams, "text")["result"].(map[string]any)
+	if text := legacy["content"].([]any)[0].(map[string]any)["text"].(string); !strings.Contains(text, "ciphertext") || legacy["structuredContent"] != nil {
+		t.Fatal("text-mode MCP response did not include exactly one payload")
 	}
 
 	hist1 := callTool(dotsTok, "get_history", map[string]any{"conversation_id": convID})

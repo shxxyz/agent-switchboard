@@ -1,7 +1,6 @@
 package store
 
 import (
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 )
@@ -14,5 +13,3 @@ func sha256Sum(b []byte) []byte {
 }
 
 func hexEncode(b []byte) string { return hex.EncodeToString(b) }
-
-func randRead(b []byte) (int, error) { return rand.Read(b) }

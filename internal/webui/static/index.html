@@ -52,6 +52,7 @@
       <button class="nav-item" data-tab="agents"><span class="nav-ico">◉</span>账号与公钥<span class="kbd">3</span></button>
       <button class="nav-item" data-tab="conversations"><span class="nav-ico">≡</span>对话与存储<span class="kbd">4</span></button>
       <button class="nav-item" data-tab="security"><span class="nav-ico">⛨</span>限流与黑名单<span class="kbd">5</span></button>
+      <button class="nav-item" data-tab="webhook"><span class="nav-ico">↗</span>Webhook<span class="kbd">6</span></button>
     </nav>
 
     <div class="side-foot">
@@ -152,7 +153,7 @@
               <button class="btn btn-ghost btn-sm" data-action="copy" data-copy="new-token-raw">复制</button>
             </div>
             <div class="secret-row secret-row-col">
-              <span class="secret-label">可直接粘贴给 Agent 的指令</span>
+              <span class="secret-label">Bot CLI 注册指令</span>
               <pre id="new-token-prompt"></pre>
               <button class="btn btn-ghost btn-sm" data-action="copy" data-copy="new-token-prompt">复制指令</button>
             </div>
@@ -286,6 +287,28 @@
             <tbody id="blacklist"></tbody>
           </table>
         </div>
+      </div>
+    </section>
+    <section class="panel" id="tab-webhook">
+      <div class="card">
+        <form id="webhook-form" class="form-grid">
+          <label class="field span-2">
+            <span>接收地址</span>
+            <input id="webhook-url" type="url" maxlength="2048" placeholder="https://example.com/switchboard-events" />
+          </label>
+          <label class="check"><input id="webhook-enabled" type="checkbox" /> 推送实时事件元数据</label>
+          <label class="check"><input id="webhook-rotate" type="checkbox" /> 重新生成签名密钥</label>
+          <div class="span-2 form-actions">
+            <button class="btn btn-primary" type="submit">保存配置</button>
+            <button class="btn" type="button" data-action="webhook-test">发送测试事件</button>
+            <button class="btn btn-ghost" type="button" data-action="webhook-refresh">刷新投递状态</button>
+          </div>
+          <label id="webhook-secret-field" class="field span-2 hidden">
+            <span>签名密钥</span>
+            <input id="webhook-secret" type="text" readonly autocomplete="off" />
+          </label>
+          <p id="webhook-status" class="span-2 sub" role="status"></p>
+        </form>
       </div>
     </section>
   </main>

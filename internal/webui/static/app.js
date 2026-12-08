@@ -11,6 +11,7 @@ const TABS = {
   agents:        ['账号与公钥', '已注册账号、在线状态与后量子公钥'],
   conversations: ['对话与存储', '会话、256 MiB 配额与零知识信封审计'],
   security:      ['限流与黑名单', '快速 429、自动封禁与 IP 管理'],
+  webhook:       ['Webhook', '通过公网 HTTPS 接收事件通知'],
 };
 
 const S = {
@@ -162,6 +163,7 @@ async function loadTab(tab) {
     else if (tab === 'agents') await loadAgents();
     else if (tab === 'conversations') await loadConversations();
     else if (tab === 'security') await loadSecurity();
+    else if (tab === 'webhook') await loadWebhook();
   } catch (ex) {
     toast(ex.message, true);
   }
@@ -193,13 +195,13 @@ async function loadOverview() {
 
   const ep = d.endpoints;
   $('endpoints').innerHTML = [
-    ['MCP 统一入口', ep.mcp],
+    ['MCP 入口（可选）', ep.mcp],
     ['HTTP 收件箱', ep.http_inbox],
     ['HTTP 轮询（支持长轮询）', ep.http_poll],
     ['历史查询（默认 10 条）', ep.http_history],
     ['加密附件二进制流', ep.attachments_binary],
     ['WSS 事件推送', ep.websocket_events],
-  ].map(([label, url]) => `
+  ].filter(([, url]) => url).map(([label, url]) => `
     <div class="row">
       <div style="min-width:0">
         <div class="row-label">${esc(label)}</div>
@@ -634,6 +636,48 @@ on($('modal-form'), 'submit', async e => {
   }
 });
 
+function showWebhookStatus(result) {
+  const parts = result ? [fmtTime(result.at), result.event, result.error || `HTTP ${result.status}`] : [];
+  if (result?.attempts) parts.push(`第 ${result.attempts} 次尝试`);
+  if (result?.next_attempt) parts.push(`下次重试 ${fmtTime(result.next_attempt)}`);
+  $('webhook-status').textContent = parts.join(' · ') || '暂无投递记录';
+}
+
+function showWebhookConfig(config) {
+  $('webhook-url').value = config.url;
+  $('webhook-enabled').checked = config.enabled;
+  $('webhook-rotate').checked = false;
+  $('webhook-secret').value = config.secret || '';
+  $('webhook-secret-field').classList.toggle('hidden', !config.secret);
+  showWebhookStatus(config.last_delivery);
+}
+
+async function loadWebhook() {
+  showWebhookConfig(await api('/admin/api/webhook'));
+}
+
+on($('webhook-form'), 'submit', async e => {
+  e.preventDefault();
+  const button = e.submitter;
+  if (button) button.disabled = true;
+  try {
+    const config = await api('/admin/api/webhook', {
+      method: 'PUT',
+      body: JSON.stringify({
+        url: $('webhook-url').value.trim(),
+        enabled: $('webhook-enabled').checked,
+        rotate_secret: $('webhook-rotate').checked,
+      }),
+    });
+    showWebhookConfig(config);
+    toast('Webhook 已保存');
+  } catch (ex) {
+    toast(ex.message, true);
+  } finally {
+    if (button) button.disabled = false;
+  }
+});
+
 /* ── delegated actions ───────────────────────────────────── */
 
 document.addEventListener('click', async e => {
@@ -751,6 +795,21 @@ document.addEventListener('click', async e => {
         await loadSecurity();
         break;
 
+      case 'webhook-test':
+        el.disabled = true;
+        try {
+          const result = await api('/admin/api/webhook/test', { method: 'POST' });
+          showWebhookStatus(result);
+          toast(result.error || 'Webhook 测试成功', !!result.error);
+        } finally {
+          el.disabled = false;
+        }
+        break;
+
+      case 'webhook-refresh':
+        showWebhookStatus((await api('/admin/api/webhook')).last_delivery);
+        break;
+
       case 'close-modal':
         closeModal();
         break;
@@ -783,7 +842,7 @@ document.addEventListener('keydown', e => {
   if (e.key === 'Escape') { closeModal(); return; }
   if (typing || e.metaKey || e.ctrlKey || e.altKey) return;
 
-  if (e.key >= '1' && e.key <= '5') {
+  if (e.key >= '1' && e.key <= '6') {
     setTab(Object.keys(TABS)[Number(e.key) - 1]);
     return;
   }
@@ -809,7 +868,7 @@ function stopAutoRefresh() {
 }
 
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && !$('app').classList.contains('hidden')) {
+  if (document.visibilityState === 'visible' && S.tab !== 'webhook' && !$('app').classList.contains('hidden')) {
     loadTab(S.tab).catch(() => {});
   }
 });

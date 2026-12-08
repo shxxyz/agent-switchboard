@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/shxxyz/agent-switchboard/internal/pqc"
+	"github.com/shxxyz/agent-switchboard/internal/protocol"
 )
 
 // TestSendWithToUsesDeterministicConversationID locks in the contract that makes the
@@ -26,11 +27,14 @@ func TestSendWithToUsesDeterministicConversationID(t *testing.T) {
 	}
 
 	// Participant order must not matter: the id is derived from a sorted set.
-	want := ConversationIDFor([]string{"alpha", "beta"})
-	if got := ConversationIDFor([]string{"beta", "alpha"}); got != want {
+	want := protocol.ConversationIDFor([]string{"alpha", "beta"})
+	if got := protocol.ConversationIDFor([]string{"beta", "alpha"}); got != want {
 		t.Fatalf("id derivation is order dependent: %q vs %q", got, want)
 	}
-	if want == ConversationIDFor([]string{"alpha", "beta", "gamma"}) {
+	if got := protocol.ConversationIDFor([]string{"alpha", "beta", "alpha", "beta"}); got != want {
+		t.Fatalf("duplicate recipient keys changed conversation ID: got %q want %q", got, want)
+	}
+	if want == protocol.ConversationIDFor([]string{"alpha", "beta", "gamma"}) {
 		t.Fatal("direct and group ids must differ")
 	}
 

@@ -82,7 +82,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Support CORS for browser-based MCP Inspectors / web agents.
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Switchboard-Token, Mcp-Session-Id, Accept")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Switchboard-Token, Mcp-Session-Id, Accept, X-Switchboard-MCP-Result")
 	w.Header().Set("Access-Control-Expose-Headers", "Mcp-Session-Id")
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
@@ -548,17 +548,15 @@ func (s *Server) handleToolCall(w http.ResponseWriter, r *http.Request, req json
 		return
 	}
 
-	pretty, _ := json.MarshalIndent(result, "", "  ")
-	writeRPC(w, http.StatusOK, jsonRPCResponse{
-		JSONRPC: "2.0",
-		ID:      req.ID,
-		Result: map[string]any{
-			"content": []map[string]any{
-				{"type": "text", "text": string(pretty)},
-			},
-			"structuredContent": result,
-		},
-	})
+	response := map[string]any{"structuredContent": result}
+	text := params.Name + " succeeded. See structuredContent."
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Switchboard-MCP-Result")), "text") {
+		raw, _ := json.Marshal(result)
+		text = string(raw)
+		delete(response, "structuredContent")
+	}
+	response["content"] = []map[string]any{{"type": "text", "text": text}}
+	writeRPC(w, http.StatusOK, jsonRPCResponse{JSONRPC: "2.0", ID: req.ID, Result: response})
 }
 
 // handleSSE supports MCP Streamable HTTP GET /mcp for server-initiated notifications.

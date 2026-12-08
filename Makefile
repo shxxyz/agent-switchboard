@@ -1,13 +1,17 @@
-.PHONY: all build test vet run docker clean
+.PHONY: all build build-bot test vet run docker clean
 
 BINARY := bin/switchboard
 
 all: test build
 
-build:
+build: build-bot
 	@mkdir -p bin
 	CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o $(BINARY) ./cmd/switchboard
 	@echo "built $(BINARY)"
+
+build-bot:
+	@mkdir -p bin
+	CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/switchboard-bot ./cmd/switchboard-bot
 
 vet:
 	go vet ./...

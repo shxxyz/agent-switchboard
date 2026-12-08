@@ -98,16 +98,22 @@ func TestStore_EndToEndAndPersistence(t *testing.T) {
 		t.Fatalf("CreateOrGetConversation: err=%v created=%v", err, created)
 	}
 
-	env, err := pqc.SealEnvelope(
-		[]byte("Hey Muse, can you cross-check this topic?"),
-		[]byte(conv.ID),
-		[]pqc.RecipientTarget{
-			{ID: museAg.ID, KeyID: museKey1.KeyID, EncryptionAlgorithm: museKey1.EncryptionAlgorithm, EncryptionPublicKey: museKey1.EncryptionPublicKey},
-			{ID: museAg.ID, KeyID: museKey2.KeyID, EncryptionAlgorithm: museKey2.EncryptionAlgorithm, EncryptionPublicKey: museKey2.EncryptionPublicKey},
-		},
-		dotsKey,
-		pqc.SigningMetadata{ConversationID: conv.ID, SenderID: dotsAg.ID},
-	)
+	targets := []pqc.RecipientTarget{
+		{ID: dotsAg.ID, KeyID: dotsKey.KeyID, EncryptionAlgorithm: dotsKey.EncryptionAlgorithm, EncryptionPublicKey: dotsKey.EncryptionPublicKey},
+		{ID: museAg.ID, KeyID: museKey1.KeyID, EncryptionAlgorithm: museKey1.EncryptionAlgorithm, EncryptionPublicKey: museKey1.EncryptionPublicKey},
+		{ID: museAg.ID, KeyID: museKey2.KeyID, EncryptionAlgorithm: museKey2.EncryptionAlgorithm, EncryptionPublicKey: museKey2.EncryptionPublicKey},
+	}
+	meta := pqc.SigningMetadata{ConversationID: conv.ID, SenderID: dotsAg.ID}
+	for _, incomplete := range [][]pqc.RecipientTarget{targets[:1], targets[:2]} {
+		env, err := pqc.SealEnvelope([]byte("missing recipient key"), []byte(conv.ID), incomplete, dotsKey, meta)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := s.SendMessage(SendMessageInput{SenderID: dotsAg.ID, ConversationID: conv.ID, Envelope: *env}); !errors.Is(err, ErrRecipientKeys) {
+			t.Fatalf("incomplete envelope accepted: %v", err)
+		}
+	}
+	env, err := pqc.SealEnvelope([]byte("Hey Muse, can you cross-check this topic?"), []byte(conv.ID), targets, dotsKey, meta)
 	if err != nil {
 		t.Fatal(err)
 	}

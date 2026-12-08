@@ -2,6 +2,7 @@ package store
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -9,9 +10,7 @@ import (
 	"github.com/shxxyz/agent-switchboard/internal/pqc"
 )
 
-// TestStore_AppendOnlyLog proves the message log is append-only and that the metadata
-// document stays small no matter how much message history a conversation holds.
-func TestStore_AppendOnlyLog(t *testing.T) {
+func TestStore_SQLiteHistory(t *testing.T) {
 	dir := t.TempDir()
 	s, err := Open(dir)
 	if err != nil {
@@ -38,7 +37,7 @@ func TestStore_AppendOnlyLog(t *testing.T) {
 	}
 
 	const n = 400
-	// 3 KiB of payload per message so the log grows meaningfully.
+	// 3 KiB of payload per message to exercise separate message and metadata storage.
 	body := make([]byte, 3<<10)
 	for i := 0; i < n; i++ {
 		env, err := pqc.SealEnvelope(body, []byte(conv.ID), targets, kDots,
@@ -55,42 +54,47 @@ func TestStore_AppendOnlyLog(t *testing.T) {
 		}
 	}
 
-	logPath := filepath.Join(dir, logDirName, conv.ID+".jsonl")
-	logInfo, err := os.Stat(logPath)
-	if err != nil {
-		t.Fatalf("log file missing: %v", err)
+	var rowCount, metadataBytes int
+	if err := s.db.QueryRow("SELECT count(*) FROM messages").Scan(&rowCount); err != nil {
+		t.Fatal(err)
 	}
-	stateInfo, err := os.Stat(filepath.Join(dir, stateFileName))
+	if err := s.db.QueryRow("SELECT sum(length(body)) FROM records").Scan(&metadataBytes); err != nil {
+		t.Fatal(err)
+	}
+	if rowCount != n || metadataBytes > 512*1024 {
+		t.Fatalf("message rows=%d, metadata bytes=%d", rowCount, metadataBytes)
+	}
+	for _, name := range []string{stateFileName, logDirName} {
+		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Fatalf("legacy file or directory %s was created: %v", name, err)
+		}
+	}
+	// Simulate a database produced by the previous SQLite release.
+	old := s.state
+	old.SchemaVersion = 4
+	rawOld, err := json.Marshal(old)
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	// The message body must dominate storage, and metadata must stay tiny.
-	if logInfo.Size() < int64(n)*(3<<10)/2 {
-		t.Fatalf("log file suspiciously small: %d bytes", logInfo.Size())
-	}
-	if stateInfo.Size() > 512*1024 {
-		t.Fatalf("state.json grew with message history: %d bytes (expected metadata-only)", stateInfo.Size())
-	}
-
-	// state.json must not contain message bodies at all.
-	raw, err := os.ReadFile(filepath.Join(dir, stateFileName))
-	if err != nil {
+	if _, err := s.db.Exec(`CREATE TABLE metadata(singleton INTEGER PRIMARY KEY,state BLOB NOT NULL)`); err != nil {
 		t.Fatal(err)
 	}
-	var probe map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &probe); err != nil {
+	if _, err := s.db.Exec("INSERT INTO metadata VALUES(1,?)", rawOld); err != nil {
 		t.Fatal(err)
 	}
-	if _, has := probe["messages"]; has {
-		t.Fatal("state.json still embeds a messages array; per-message state rewrite was not removed")
+	if _, err := s.db.Exec("DROP TABLE records; DROP TABLE message_replays"); err != nil {
+		t.Fatal(err)
 	}
 
-	// Reindexing on reopen must recover exactly the same history.
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
 	s2, err := Open(dir)
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
+	t.Cleanup(func() { _ = s2.Close() })
 	got, err := s2.GetHistory(GetHistoryInput{ID: "chatgpt-dots", ConversationID: conv.ID, Limit: 50})
 	if err != nil {
 		t.Fatal(err)
@@ -101,9 +105,31 @@ func TestStore_AppendOnlyLog(t *testing.T) {
 	if got.Messages[len(got.Messages)-1].Seq != n {
 		t.Fatalf("expected newest seq %d, got %d", n, got.Messages[len(got.Messages)-1].Seq)
 	}
+	first, err := s2.readMessage(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resend := SendMessageInput{SenderID: first.SenderID, ConversationID: first.ConversationID, Envelope: first.Envelope}
+	if _, _, err := s2.SendMessage(resend); !errors.Is(err, ErrMessageReplay) {
+		t.Fatalf("replay after upgrade: %v", err)
+	}
 
-	// Pruning must rewrite the log and shrink it.
+	// Failing the metadata write must also roll back the deleted message rows.
 	keep := 10
+	if _, err := s2.db.Exec(`CREATE TEMP TRIGGER fail_metadata BEFORE UPDATE ON records WHEN NEW.kind = 'conversation'
+		BEGIN SELECT RAISE(ABORT, 'simulated metadata write failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s2.PruneConversation(conv.ID, PruneConversationInput{KeepLast: &keep}); err == nil {
+		t.Fatal("prune succeeded despite metadata write failure")
+	}
+	afterFailure, err := s2.GetHistory(GetHistoryInput{ID: "chatgpt-dots", ConversationID: conv.ID})
+	if err != nil || afterFailure.TotalMessages != n {
+		t.Fatalf("failed prune changed history: %+v, err=%v", afterFailure, err)
+	}
+	if _, err := s2.db.Exec("DROP TRIGGER fail_metadata"); err != nil {
+		t.Fatal(err)
+	}
 	res, err := s2.PruneConversation(conv.ID, PruneConversationInput{KeepLast: &keep})
 	if err != nil {
 		t.Fatal(err)
@@ -111,21 +137,27 @@ func TestStore_AppendOnlyLog(t *testing.T) {
 	if res.DeletedMessages != n-10 || res.RemainingMessages != 10 {
 		t.Fatalf("unexpected prune result: %+v", res)
 	}
-	after, err := os.Stat(logPath)
-	if err != nil {
+	if err := s2.db.QueryRow("SELECT count(*) FROM messages").Scan(&rowCount); err != nil {
 		t.Fatal(err)
 	}
-	if after.Size() >= logInfo.Size()/2 {
-		t.Fatalf("log did not shrink after prune: %d -> %d", logInfo.Size(), after.Size())
+	if rowCount != keep || s2.Stats().CurrentSeq != n {
+		t.Fatalf("after prune: message rows=%d, global seq=%d", rowCount, s2.Stats().CurrentSeq)
+	}
+	if _, _, err := s2.SendMessage(resend); !errors.Is(err, ErrMessageReplay) {
+		t.Fatalf("replay after prune: %v", err)
+	}
+
+}
+
+func TestStore_MigratesLegacyHistory(t *testing.T) {
+	for _, format := range []string{"inline", "jsonl"} {
+		t.Run(format, func(t *testing.T) { testLegacyHistory(t, format) })
 	}
 }
 
-// TestStore_MigratesLegacyInlineMessages ensures schema<=2 state.json files are upgraded in place.
-func TestStore_MigratesLegacyInlineMessages(t *testing.T) {
+func testLegacyHistory(t *testing.T, format string) {
+	t.Helper()
 	dir := t.TempDir()
-	kDots, _ := pqc.GenerateKeyBundle("dots")
-	kMuse, _ := pqc.GenerateKeyBundle("muse")
-
 	convID := "conv_legacy01"
 	legacy := map[string]any{
 		"schema_version": 2,
@@ -160,6 +192,28 @@ func TestStore_MigratesLegacyInlineMessages(t *testing.T) {
 			},
 		},
 	}
+	if format == "jsonl" {
+		legacy["schema_version"] = 3
+		legacy["next_seq"] = 1 // The last log record was fsynced before metadata.
+		messages := legacy["messages"].([]any)
+		delete(legacy, "messages")
+		path := filepath.Join(dir, logDirName)
+		if err := os.Mkdir(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		var log []byte
+		for _, msg := range messages {
+			raw, err := json.Marshal(msg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			log = append(append(log, raw...), '\n')
+		}
+		log = append(log, `{"incomplete":`...)
+		if err := os.WriteFile(filepath.Join(path, convID+".jsonl"), log, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	raw, _ := json.Marshal(legacy)
 	if err := os.WriteFile(filepath.Join(dir, stateFileName), raw, 0o600); err != nil {
 		t.Fatal(err)
@@ -169,8 +223,12 @@ func TestStore_MigratesLegacyInlineMessages(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open legacy state: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(dir, logDirName, convID+".jsonl")); err != nil {
-		t.Fatalf("expected migrated jsonl log: %v", err)
+	t.Cleanup(func() { _ = s.Close() })
+	if original, err := os.ReadFile(filepath.Join(dir, stateFileName)); err != nil || string(original) != string(raw) {
+		t.Fatalf("original state changed: %v", err)
+	}
+	if s.Stats().CurrentSeq != 2 {
+		t.Fatal("global sequence was not recovered")
 	}
 	hist, err := s.GetHistory(GetHistoryInput{ID: "chatgpt-dots", ConversationID: convID})
 	if err != nil {
@@ -183,6 +241,18 @@ func TestStore_MigratesLegacyInlineMessages(t *testing.T) {
 	if conv.MessageCount != 2 || conv.StorageBytes <= 0 || conv.LastMessageSeq != 2 {
 		t.Fatalf("migrated counters wrong: %+v", conv)
 	}
-	_ = kDots
-	_ = kMuse
+	if _, err := s.PruneConversation(convID, PruneConversationInput{ClearAll: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if stats := reopened.Stats(); stats.MessagesTotal != 0 || stats.CurrentSeq != 2 {
+		t.Fatalf("legacy import ran again: %+v", stats)
+	}
 }

@@ -60,7 +60,13 @@ type wsClientCommand struct {
 }
 
 // ServeHTTP handles GET /api/v1/ws (and /ws) WebSocket upgrades authenticated by agent_token.
-func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+func (h *Hub) Handler(markRead func(string, string, int64, []string)) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h.serve(w, r, markRead)
+	})
+}
+
+func (h *Hub) serve(w http.ResponseWriter, r *http.Request, markRead func(string, string, int64, []string)) {
 	token := security.ExtractBearerToken(r)
 	ag, err := h.st.AuthenticateAgent(token)
 	if err != nil {
@@ -121,14 +127,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				Limit:    100,
 			}); err == nil {
 				for _, m := range res.Messages {
-					_ = sendJSON(events.Event{
-						Type:           "message.created",
-						Seq:            m.Seq,
-						ConversationID: m.ConversationID,
-						ID:             m.SenderID,
-						Timestamp:      m.CreatedAt,
-						Payload:        m,
-					})
+					_ = sendJSON(events.MessageCreated(m))
 				}
 			}
 		}
@@ -163,33 +162,12 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					Limit:          100,
 				}); err == nil {
 					for _, m := range res.Messages {
-						_ = sendJSON(events.Event{
-							Type:           "message.created",
-							Seq:            m.Seq,
-							ConversationID: m.ConversationID,
-							ID:             m.SenderID,
-							Timestamp:      m.CreatedAt,
-							Payload:        m,
-						})
+						_ = sendJSON(events.MessageCreated(m))
 					}
 				}
 			case "mark_read":
 				if cmd.ConversationID != "" {
-					if cursor, rem, conv, err := h.st.MarkRead(ag.ID, cmd.ConversationID, cmd.UpToSeq, cmd.MessageIDs); err == nil {
-						h.bus.PublishToAgents(conv.Participants, events.Event{
-							Type:           "message.read",
-							Seq:            cursor,
-							ConversationID: conv.ID,
-							ID:             ag.ID,
-							Timestamp:      time.Now().UTC(),
-							Payload: map[string]any{
-								"conversation_id":  conv.ID,
-								"id":               ag.ID,
-								"last_read_seq":    cursor,
-								"unread_remaining": rem,
-							},
-						})
-					}
+					markRead(ag.ID, cmd.ConversationID, cmd.UpToSeq, cmd.MessageIDs)
 				}
 			}
 		}

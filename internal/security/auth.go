@@ -86,8 +86,8 @@ func (a *AdminAuth) VerifyPassword(password string) bool {
 // AllowLogin reports whether ip may attempt a login now; when blocked it returns Retry-After seconds.
 func (a *AdminAuth) AllowLogin(ip string) (bool, int) {
 	a.mu.RLock()
+	defer a.mu.RUnlock()
 	st := a.logins[ip]
-	a.mu.RUnlock()
 	if st == nil {
 		return true, 0
 	}

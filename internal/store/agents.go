@@ -1,6 +1,9 @@
 package store
 
 import (
+	"database/sql"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -8,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/shxxyz/agent-switchboard/internal/events"
 	"github.com/shxxyz/agent-switchboard/internal/model"
 	"github.com/shxxyz/agent-switchboard/internal/pqc"
 )
@@ -47,6 +51,7 @@ func (s *Store) CreateRegistrationToken(label, suggestedID string, ttlSeconds in
 
 	s.mu.Lock()
 	s.state.RegistrationTokens[tok.ID] = tok
+	s.changed("token", tok.ID, tok)
 	s.regByToken[tok.TokenHash] = tok.ID
 	s.appendAuditLocked("token_created", "", "admin", fmt.Sprintf("Created auth token %s (%s)", tok.ID, label))
 	err := s.saveLocked()
@@ -79,6 +84,7 @@ func (s *Store) RevokeRegistrationToken(id string) error {
 		return ErrNotFound
 	}
 	tok.Revoked = true
+	s.changed("token", id, tok)
 	s.detachBoundTokenLocked(tok)
 	s.appendAuditLocked("token_revoked", "", "admin", "Revoked token "+id)
 	return s.saveLocked()
@@ -94,6 +100,7 @@ func (s *Store) DeleteRegistrationToken(id string) error {
 	s.detachBoundTokenLocked(tok)
 	delete(s.regByToken, tok.TokenHash)
 	delete(s.state.RegistrationTokens, id)
+	s.changed("token", id, nil)
 	return s.saveLocked()
 }
 
@@ -105,6 +112,7 @@ func (s *Store) detachBoundTokenLocked(tok *model.RegistrationToken) {
 		delete(s.agentByToken, ag.TokenHash)
 		ag.TokenHash = ""
 		ag.TokenPrefix = "(revoked)"
+		s.changed("agent", ag.ID, ag)
 	}
 }
 
@@ -239,7 +247,11 @@ func (s *Store) RegisterAgent(in RegisterAgentInput) (*RegisterAgentResult, erro
 		}
 		ag.UpdatedAt = now
 		ag.LastSeenAt = &now
+		s.changed("agent", ag.ID, ag)
 		if len(added) > 0 {
+			for _, key := range added {
+				s.queueWebhook(events.AgentKeyUpdated(ag.ID, "added", key.KeyID, now))
+			}
 			s.appendAuditLocked("agent_keys_added", "", ag.ID,
 				fmt.Sprintf("Appended %d public key(s) to %q", len(added), ag.ID))
 			if err := s.saveLocked(); err != nil {
@@ -287,7 +299,10 @@ func (s *Store) RegisterAgent(in RegisterAgentInput) (*RegisterAgentResult, erro
 	s.agentByToken[tokHash] = id
 	regTok.BoundID = id
 	regTok.BoundAt = &now
+	s.changed("token", regTok.ID, regTok)
+	s.changed("agent", ag.ID, ag)
 
+	s.queueWebhook(events.AgentRegistered(ag))
 	s.appendAuditLocked("agent_registered", "", id,
 		fmt.Sprintf("Registered %q with %d key(s); token %s bound", id, len(validated), regTok.ID))
 	if err := s.saveLocked(); err != nil {
@@ -323,6 +338,7 @@ func (s *Store) TouchAgentSeen(id string) {
 	s.mu.Lock()
 	if ag, ok := s.state.Agents[id]; ok {
 		ag.LastSeenAt = &now
+		s.changed("agent", ag.ID, ag)
 	}
 	s.mu.Unlock()
 }
@@ -377,6 +393,8 @@ func (s *Store) AddAgentKey(id string, kb pqc.PublicKeyBundle) (*model.PublicKey
 	}
 	ag.PublicKeys = append(ag.PublicKeys, rec)
 	ag.UpdatedAt = now
+	s.changed("agent", ag.ID, ag)
+	s.queueWebhook(events.AgentKeyUpdated(id, "added", keyID, now))
 	s.appendAuditLocked("agent_key_added", "", id, "Added public key "+keyID)
 	if err := s.saveLocked(); err != nil {
 		return nil, err
@@ -406,6 +424,8 @@ func (s *Store) RevokeAgentKey(id, keyID string) error {
 		return ErrNotFound
 	}
 	ag.UpdatedAt = now
+	s.changed("agent", ag.ID, ag)
+	s.queueWebhook(events.AgentKeyUpdated(id, "revoked", keyID, now))
 	s.appendAuditLocked("agent_key_revoked", "", id, "Revoked public key "+keyID)
 	return s.saveLocked()
 }
@@ -418,6 +438,7 @@ func (s *Store) SetAgentDisabled(id string, disabled bool) error {
 		return ErrNotFound
 	}
 	ag.Disabled = disabled
+	s.changed("agent", id, ag)
 	ag.UpdatedAt = time.Now().UTC()
 	action := "enabled"
 	if disabled {
@@ -441,6 +462,7 @@ func (s *Store) RotateAgentToken(id string) (string, error) {
 		if oldRegID, exists := s.regByToken[ag.TokenHash]; exists {
 			if oldTok, ok := s.state.RegistrationTokens[oldRegID]; ok {
 				oldTok.Revoked = true
+				s.changed("token", oldRegID, oldTok)
 			}
 		}
 	}
@@ -450,6 +472,7 @@ func (s *Store) RotateAgentToken(id string) (string, error) {
 	ag.TokenHash = h
 	ag.TokenPrefix = raw[:15] + "…"
 	ag.UpdatedAt = now
+	s.changed("agent", ag.ID, ag)
 	s.agentByToken[h] = id
 
 	tok := &model.RegistrationToken{
@@ -463,6 +486,7 @@ func (s *Store) RotateAgentToken(id string) (string, error) {
 		CreatedAt:   now,
 	}
 	s.state.RegistrationTokens[tok.ID] = tok
+	s.changed("token", tok.ID, tok)
 	s.regByToken[h] = tok.ID
 	ag.RegisteredVia = tok.ID
 
@@ -486,11 +510,40 @@ func (s *Store) DeleteAgent(id string) error {
 		if regID, exists := s.regByToken[ag.TokenHash]; exists {
 			delete(s.regByToken, ag.TokenHash)
 			delete(s.state.RegistrationTokens, regID)
+			s.changed("token", regID, nil)
 		}
 	}
+	for _, key := range ag.PublicKeys {
+		s.changed("historical_key", id+"|"+key.KeyID, key)
+	}
 	delete(s.state.Agents, id)
+	s.changed("agent", id, nil)
 	s.appendAuditLocked("agent_deleted", "", "admin", "Deleted account "+id)
 	return s.saveLocked()
+}
+
+// GetSigningKey returns a public key for verifying an existing envelope, including revoked keys.
+func (s *Store) GetSigningKey(id, keyID string) (model.PublicKeyRecord, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if ag := s.state.Agents[id]; ag != nil {
+		for _, key := range ag.PublicKeys {
+			if key.KeyID == keyID {
+				return key, nil
+			}
+		}
+	}
+	var raw []byte
+	err := s.db.QueryRow("SELECT body FROM records WHERE kind='historical_key' AND id=?", id+"|"+keyID).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return model.PublicKeyRecord{}, ErrNotFound
+	}
+	if err != nil {
+		return model.PublicKeyRecord{}, err
+	}
+	var key model.PublicKeyRecord
+	err = json.Unmarshal(raw, &key)
+	return key, err
 }
 
 // --- Attachments (encrypted binary blobs) ---
@@ -520,7 +573,19 @@ func (s *Store) writeBlobFile(attachmentID string, data []byte) error {
 		_ = os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, target)
+	if err := os.Rename(tmp, target); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	dir, err := os.Open(s.blobsDir)
+	if err == nil {
+		defer dir.Close()
+		err = dir.Sync()
+	}
+	if err != nil {
+		_ = os.Remove(target)
+	}
+	return err
 }
 
 func (s *Store) StoreStagedAttachment(id, attachmentID, contentType, filename string, raw []byte) (*model.AttachmentRecord, error) {
@@ -561,6 +626,7 @@ func (s *Store) StoreStagedAttachment(id, attachmentID, contentType, filename st
 		CreatedAt:        time.Now().UTC(),
 	}
 	s.state.Attachments[rec.ID] = rec
+	s.changed("attachment", rec.ID, rec)
 	if err := s.saveLocked(); err != nil {
 		_ = os.Remove(s.blobPath(rec.ID))
 		delete(s.state.Attachments, rec.ID)

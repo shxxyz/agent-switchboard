@@ -17,7 +17,9 @@ import (
 	"time"
 
 	"github.com/shxxyz/agent-switchboard/internal/api"
+	"github.com/shxxyz/agent-switchboard/internal/bot"
 	"github.com/shxxyz/agent-switchboard/internal/pqc"
+	"github.com/shxxyz/agent-switchboard/internal/protocol"
 	"github.com/shxxyz/agent-switchboard/internal/security"
 	"github.com/shxxyz/agent-switchboard/internal/store"
 )
@@ -27,6 +29,11 @@ func main() {
 		switch os.Args[1] {
 		case "healthcheck":
 			runHealthcheck(os.Args[2:])
+			return
+		case "bot":
+			if err := bot.Run(os.Args[2:], os.Stdin, os.Stdout, os.Stderr); err != nil {
+				log.Fatal(err)
+			}
 			return
 		case "crypto":
 			runCryptoCLI(os.Args[2:])
@@ -42,8 +49,9 @@ func main() {
 func runServer(args []string) {
 	fs := flag.NewFlagSet("server", flag.ExitOnError)
 	publicAddr := fs.String("public-addr", envOr("SWITCHBOARD_PUBLIC_ADDR", envOr("SWITCHBOARD_ADDR", ":8080")), "Public MCP / Agent API / WSS listen address (point Cloudflare Tunnel here)")
-	adminAddr := fs.String("admin-addr", envOr("SWITCHBOARD_ADMIN_ADDR", ":8081"), "Private WebUI / Admin API listen address (keep local-only)")
+	adminAddr := fs.String("admin-addr", envOr("SWITCHBOARD_ADMIN_ADDR", "127.0.0.1:8081"), "Private WebUI / Admin API listen address (keep local-only)")
 	publicURL := fs.String("public-url", envOr("SWITCHBOARD_PUBLIC_URL", ""), "Public Cloudflare Tunnel base URL shown in WebUI prompts (e.g. https://sb.example.com)")
+	disableMCP := fs.Bool("disable-mcp", strings.EqualFold(envOr("SWITCHBOARD_DISABLE_MCP", "false"), "true"), "Disable /mcp and use HTTP for bot access")
 	dataDir := fs.String("data-dir", envOr("SWITCHBOARD_DATA_DIR", "./data"), "Persistent data directory")
 	adminPass := fs.String("admin-password", os.Getenv("SWITCHBOARD_ADMIN_PASSWORD"), "Admin password for WebUI")
 	_ = fs.Parse(args)
@@ -53,6 +61,7 @@ func runServer(args []string) {
 		log.Fatalf("failed to open store at %s: %v", *dataDir, err)
 	}
 
+	defer st.Close()
 	adminAuth, generatedPass, err := security.NewAdminAuth(st, *adminPass)
 	if err != nil {
 		log.Fatalf("failed to initialize admin auth: %v", err)
@@ -62,7 +71,10 @@ func runServer(args []string) {
 	if defaultPublic == "" {
 		defaultPublic = "http://127.0.0.1" + displayPort(*publicAddr)
 	}
-	srv := api.NewServer(st, adminAuth, defaultPublic)
+	srv := api.NewServer(st, adminAuth, api.ServerOptions{PublicBaseURL: defaultPublic, DisableMCP: *disableMCP})
+	webhookCtx, stopWebhooks := context.WithCancel(context.Background())
+	webhooksDone := srv.StartWebhooks(webhookCtx)
+	defer func() { stopWebhooks(); <-webhooksDone }()
 
 	// Background cleanup for stale rate-limit IP buckets.
 	cleanupStop := make(chan struct{})
@@ -93,7 +105,9 @@ func runServer(args []string) {
 	}
 
 	log.Printf("⚡ Agent Switchboard starting in dual-port isolated mode (data: %s)", *dataDir)
-	log.Printf("   [PUBLIC  %s] MCP:         http://127.0.0.1%s/mcp  (expose via Cloudflare Tunnel)", *publicAddr, displayPort(*publicAddr))
+	if !*disableMCP {
+		log.Printf("   [PUBLIC  %s] MCP:         http://127.0.0.1%s/mcp  (expose via Cloudflare Tunnel)", *publicAddr, displayPort(*publicAddr))
+	}
 	log.Printf("   [PUBLIC  %s] HTTP API:    http://127.0.0.1%s/api/v1/*", *publicAddr, displayPort(*publicAddr))
 	log.Printf("   [PUBLIC  %s] WebSocket:   ws://127.0.0.1%s/api/v1/ws", *publicAddr, displayPort(*publicAddr))
 	log.Printf("   [PRIVATE %s] WebUI/Admin: http://127.0.0.1%s/     (local-only, NOT exposed to tunnel)", *adminAddr, displayPort(*adminAddr))
@@ -217,7 +231,7 @@ func runCryptoCLI(args []string) {
 			for _, tgt := range targets {
 				ids = append(ids, tgt.ID)
 			}
-			*convID = store.ConversationIDFor(ids)
+			*convID = protocol.ConversationIDFor(ids)
 			fmt.Fprintf(os.Stderr, "derived conversation_id: %s\n", *convID)
 		}
 		plaintext := []byte(*message)
@@ -271,7 +285,7 @@ func runCryptoCLI(args []string) {
 			fmt.Fprintln(os.Stderr, "at least 2 participants required")
 			os.Exit(2)
 		}
-		fmt.Println(store.ConversationIDFor(ids))
+		fmt.Println(protocol.ConversationIDFor(ids))
 
 	case "open":
 		fs := flag.NewFlagSet("open", flag.ExitOnError)

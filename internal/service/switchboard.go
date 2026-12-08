@@ -8,6 +8,7 @@ import (
 	"github.com/shxxyz/agent-switchboard/internal/events"
 	"github.com/shxxyz/agent-switchboard/internal/model"
 	"github.com/shxxyz/agent-switchboard/internal/pqc"
+	"github.com/shxxyz/agent-switchboard/internal/protocol"
 	"github.com/shxxyz/agent-switchboard/internal/store"
 )
 
@@ -18,13 +19,14 @@ type WSStatusProvider interface {
 
 // Switchboard implements all core agent messaging operations shared across MCP, REST HTTP, and WS.
 type Switchboard struct {
-	st  *store.Store
-	bus *events.Bus
-	ws  WSStatusProvider
+	st          *store.Store
+	bus         *events.Bus
+	ws          WSStatusProvider
+	mcpDisabled bool
 }
 
-func New(st *store.Store, bus *events.Bus, wsStatus WSStatusProvider) *Switchboard {
-	return &Switchboard{st: st, bus: bus, ws: wsStatus}
+func New(st *store.Store, bus *events.Bus, wsStatus WSStatusProvider, mcpDisabled bool) *Switchboard {
+	return &Switchboard{st: st, bus: bus, ws: wsStatus, mcpDisabled: mcpDisabled}
 }
 
 func (sb *Switchboard) isWSConnected(id string) bool {
@@ -48,7 +50,7 @@ type RegisterResult struct {
 }
 
 type EndpointsInfo struct {
-	MCP         string `json:"mcp"`
+	MCP         string `json:"mcp,omitempty"`
 	HTTPInbox   string `json:"http_inbox"`
 	HTTPPoll    string `json:"http_poll"`
 	HTTPHistory string `json:"http_history"`
@@ -73,8 +75,8 @@ func DefaultCryptoSpec() CryptoSpecInfo {
 	}
 }
 
-func DefaultEndpoints(baseHTTP, baseWS string) EndpointsInfo {
-	return EndpointsInfo{
+func (sb *Switchboard) Endpoints(baseHTTP, baseWS string) EndpointsInfo {
+	endpoints := EndpointsInfo{
 		MCP:         baseHTTP + "/mcp",
 		HTTPInbox:   baseHTTP + "/api/v1/inbox/send",
 		HTTPPoll:    baseHTTP + "/api/v1/inbox/poll",
@@ -83,6 +85,10 @@ func DefaultEndpoints(baseHTTP, baseWS string) EndpointsInfo {
 		Attachments: baseHTTP + "/api/v1/attachments",
 		WebSocket:   baseWS + "/api/v1/ws",
 	}
+	if sb.mcpDisabled {
+		endpoints.MCP = ""
+	}
+	return endpoints
 }
 
 // RegisterAgent registers a new account using a WebUI-issued token + lowercase slug id + self-generated PQC public keys,
@@ -103,15 +109,7 @@ func (sb *Switchboard) RegisterAgent(in store.RegisterAgentInput, baseHTTP, base
 	action := "registered"
 	notice := "Registration succeeded. Your token is permanently bound to this id (immutable). Use the same token to authenticate send_message, poll_messages, get_history, mark_read, and WSS calls. You may call register_agent again (omitting id) to append additional public keys."
 	if res.IsNewAgent {
-		sb.bus.PublishToAgents(ids, events.Event{
-			Type:      "agent.registered",
-			ID:        ag.ID,
-			Timestamp: ag.CreatedAt,
-			Payload: map[string]any{
-				"id":        ag.ID,
-				"key_count": len(ag.PublicKeys),
-			},
-		})
+		sb.bus.PublishToAgents(ids, events.AgentRegistered(ag))
 	} else {
 		action = "keys_added"
 		notice = "Additional public key(s) appended to your bound account. Account id remains unchanged."
@@ -127,43 +125,22 @@ func (sb *Switchboard) RegisterAgent(in store.RegisterAgentInput, baseHTTP, base
 		TokenPrefix: ag.TokenPrefix,
 		AddedKeys:   res.AddedKeys,
 		PublicKeys:  ag.PublicKeys,
-		Endpoints:   DefaultEndpoints(baseHTTP, baseWS),
+		Endpoints:   sb.Endpoints(baseHTTP, baseWS),
 		CryptoSpec:  DefaultCryptoSpec(),
 		Notice:      notice,
 	}, nil
 }
 
-// SendResult summarizes a persisted E2EE message.
-type SendResult struct {
-	MessageID         string    `json:"message_id"`
-	Seq               int64     `json:"seq"`
-	ConversationID    string    `json:"conversation_id"`
-	ConversationType  string    `json:"conversation_type"`
-	DeliveredTo       []string  `json:"delivered_to"`
-	WrappedKeyCount   int       `json:"wrapped_key_count"`
-	AttachmentCount   int       `json:"attachment_count"`
-	StorageBytes      int64     `json:"storage_bytes"`
-	ConvStorageBytes  int64     `json:"conversation_storage_bytes"`
-	ConvMaxBytes      int64     `json:"conversation_max_bytes"`
-	SignatureVerified bool      `json:"signature_verified"`
-	CreatedAt         time.Time `json:"created_at"`
-}
-
 // SendMessage validates, verifies the hybrid PQC signature, stores, and broadcasts a new message.
-func (sb *Switchboard) SendMessage(in store.SendMessageInput) (*SendResult, error) {
-	msg, conv, err := sb.st.SendMessage(in)
+func (sb *Switchboard) SendMessage(in store.SendMessageInput) (*protocol.SendResult, error) {
+	msg, conv, created, err := sb.st.SaveMessage(in)
 	if err != nil {
 		return nil, err
 	}
 
-	sb.bus.PublishToAgents(conv.Participants, events.Event{
-		Type:           "message.created",
-		Seq:            msg.Seq,
-		ConversationID: conv.ID,
-		ID:             msg.SenderID,
-		Timestamp:      msg.CreatedAt,
-		Payload:        msg,
-	})
+	if created {
+		sb.bus.PublishToAgents(conv.Participants, events.MessageCreated(msg))
+	}
 
 	recipients := make([]string, 0, len(conv.Participants))
 	for _, p := range conv.Participants {
@@ -172,7 +149,7 @@ func (sb *Switchboard) SendMessage(in store.SendMessageInput) (*SendResult, erro
 		}
 	}
 
-	return &SendResult{
+	return &protocol.SendResult{
 		MessageID:         msg.ID,
 		Seq:               msg.Seq,
 		ConversationID:    conv.ID,
@@ -216,17 +193,8 @@ type PollInput struct {
 	WaitSeconds    int
 }
 
-type PollResponse struct {
-	ID          string           `json:"id"`
-	Messages    []*model.Message `json:"messages"`
-	NextSeq     int64            `json:"next_seq"`
-	HasMore     bool             `json:"has_more"`
-	UnreadTotal int              `json:"unread_total"`
-	PolledAt    time.Time        `json:"polled_at"`
-}
-
 // PollMessages fetches matching messages immediately, or long-polls up to 30s if wait_seconds > 0.
-func (sb *Switchboard) PollMessages(ctx context.Context, in PollInput) (*PollResponse, error) {
+func (sb *Switchboard) PollMessages(ctx context.Context, in PollInput) (*protocol.PollResponse, error) {
 	sb.st.TouchAgentSeen(in.ID)
 
 	query := func() (*store.PollMessagesResult, error) {
@@ -280,7 +248,7 @@ func (sb *Switchboard) PollMessages(ctx context.Context, in PollInput) (*PollRes
 		}
 	}
 
-	return &PollResponse{
+	return &protocol.PollResponse{
 		ID:          in.ID,
 		Messages:    res.Messages,
 		NextSeq:     res.NextSeq,
@@ -290,35 +258,15 @@ func (sb *Switchboard) PollMessages(ctx context.Context, in PollInput) (*PollRes
 	}, nil
 }
 
-type MarkReadResult struct {
-	ConversationID  string    `json:"conversation_id"`
-	ID              string    `json:"id"`
-	LastReadSeq     int64     `json:"last_read_seq"`
-	UnreadRemaining int       `json:"unread_remaining"`
-	MarkedAt        time.Time `json:"marked_at"`
-}
-
 // MarkRead updates the read cursor and broadcasts a read-receipt event.
-func (sb *Switchboard) MarkRead(id, convID string, upToSeq int64, messageIDs []string) (*MarkReadResult, error) {
+func (sb *Switchboard) MarkRead(id, convID string, upToSeq int64, messageIDs []string) (*protocol.MarkReadResult, error) {
 	cursor, rem, conv, err := sb.st.MarkRead(id, convID, upToSeq, messageIDs)
 	if err != nil {
 		return nil, err
 	}
 	now := time.Now().UTC()
-	sb.bus.PublishToAgents(conv.Participants, events.Event{
-		Type:           "message.read",
-		Seq:            cursor,
-		ConversationID: conv.ID,
-		ID:             id,
-		Timestamp:      now,
-		Payload: map[string]any{
-			"conversation_id":  conv.ID,
-			"id":               id,
-			"last_read_seq":    cursor,
-			"unread_remaining": rem,
-		},
-	})
-	return &MarkReadResult{
+	sb.bus.PublishToAgents(conv.Participants, events.MessageRead(conv.ID, id, cursor, rem, now))
+	return &protocol.MarkReadResult{
 		ConversationID:  conv.ID,
 		ID:              id,
 		LastReadSeq:     cursor,
@@ -417,7 +365,7 @@ func (sb *Switchboard) ListConversations(id, filterConvID string, includeKeys, i
 	resp := &ConversationsResponse{
 		Self:          sb.agentToView(selfAg),
 		Conversations: convInfos,
-		Endpoints:     DefaultEndpoints(baseHTTP, baseWS),
+		Endpoints:     sb.Endpoints(baseHTTP, baseWS),
 		CryptoSpec:    DefaultCryptoSpec(),
 	}
 	if includeDirectory {
@@ -443,13 +391,7 @@ func (sb *Switchboard) CreateConversation(creatorID, title, convType string, par
 		return nil, false, err
 	}
 	if created {
-		sb.bus.PublishToAgents(conv.Participants, events.Event{
-			Type:           "conversation.created",
-			ConversationID: conv.ID,
-			ID:             creatorID,
-			Timestamp:      conv.CreatedAt,
-			Payload:        conv,
-		})
+		sb.bus.PublishToAgents(conv.Participants, events.ConversationCreated(conv))
 	}
 	parts := make([]ParticipantInfo, 0, len(conv.Participants))
 	for _, pid := range conv.Participants {
@@ -524,16 +466,7 @@ func (sb *Switchboard) broadcastKeyEvent(id, op, keyID string) {
 	for _, a := range all {
 		ids = append(ids, a.ID)
 	}
-	sb.bus.PublishToAgents(ids, events.Event{
-		Type:      "agent.key_updated",
-		ID:        id,
-		Timestamp: time.Now().UTC(),
-		Payload: map[string]any{
-			"id":        id,
-			"operation": op,
-			"key_id":    keyID,
-		},
-	})
+	sb.bus.PublishToAgents(ids, events.AgentKeyUpdated(id, op, keyID, time.Now().UTC()))
 }
 
 func (sb *Switchboard) agentToView(ag *model.Agent) model.AgentView {

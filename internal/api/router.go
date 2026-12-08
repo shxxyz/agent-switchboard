@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io/fs"
@@ -13,6 +14,7 @@ import (
 	"github.com/shxxyz/agent-switchboard/internal/security"
 	"github.com/shxxyz/agent-switchboard/internal/service"
 	"github.com/shxxyz/agent-switchboard/internal/store"
+	"github.com/shxxyz/agent-switchboard/internal/webhook"
 	"github.com/shxxyz/agent-switchboard/internal/webui"
 	"github.com/shxxyz/agent-switchboard/internal/ws"
 )
@@ -25,23 +27,28 @@ import (
 type Server struct {
 	st                   *store.Store
 	bus                  *events.Bus
+	webhooks             *webhook.Dispatcher
 	guard                *security.Guard
 	adminAuth            *security.AdminAuth
 	wsHub                *ws.Hub
 	svc                  *service.Switchboard
-	mcpSrv               *mcp.Server
 	defaultPublicBaseURL string
 	publicHandler        http.Handler
 	adminHandler         http.Handler
 }
 
-func NewServer(st *store.Store, adminAuth *security.AdminAuth, defaultPublicBaseURL string) *Server {
+type ServerOptions struct {
+	PublicBaseURL string
+	DisableMCP    bool
+}
+
+func NewServer(st *store.Store, adminAuth *security.AdminAuth, options ServerOptions) *Server {
 	bus := events.NewBus()
 	guard := security.NewGuard(st)
 	wsHub := ws.NewHub(st, bus, guard)
-	svc := service.New(st, bus, wsHub)
+	svc := service.New(st, bus, wsHub, options.DisableMCP)
 
-	defaultPublicBaseURL = strings.TrimRight(strings.TrimSpace(defaultPublicBaseURL), "/")
+	defaultPublicBaseURL := strings.TrimRight(strings.TrimSpace(options.PublicBaseURL), "/")
 	if defaultPublicBaseURL == "" {
 		defaultPublicBaseURL = "http://127.0.0.1:8080"
 	}
@@ -49,16 +56,13 @@ func NewServer(st *store.Store, adminAuth *security.AdminAuth, defaultPublicBase
 	s := &Server{
 		st:                   st,
 		bus:                  bus,
+		webhooks:             webhook.New(),
 		guard:                guard,
 		adminAuth:            adminAuth,
 		wsHub:                wsHub,
 		svc:                  svc,
 		defaultPublicBaseURL: defaultPublicBaseURL,
 	}
-	// The MCP surface must advertise the configured public origin, not r.Host,
-	// otherwise agents behind Cloudflare Tunnel receive unreachable endpoints.
-	s.mcpSrv = mcp.NewServer(st, svc, bus, guard, s.publicBaseURLs)
-
 	// --- 1. Public Agent / MCP / WSS Router (Exposed to Cloudflare Tunnel) ---
 	publicMux := http.NewServeMux()
 	publicMux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -70,14 +74,21 @@ func NewServer(st *store.Store, adminAuth *security.AdminAuth, defaultPublicBase
 	})
 
 	// Unified MCP Endpoint (Streamable HTTP + SSE)
-	publicMux.Handle("/mcp", s.mcpSrv)
+	if !options.DisableMCP {
+		publicMux.Handle("/mcp", mcp.NewServer(st, svc, bus, guard, s.publicBaseURLs))
+	}
 
 	// WebSocket real-time event stream (wss:// behind Cloudflare Tunnel)
-	publicMux.Handle("/ws", wsHub)
-	publicMux.Handle("/api/v1/ws", wsHub)
+	wsHandler := wsHub.Handler(func(id, convID string, seq int64, ids []string) {
+		_, _ = svc.MarkRead(id, convID, seq, ids)
+	})
+	publicMux.Handle("/ws", wsHandler)
+	publicMux.Handle("/api/v1/ws", wsHandler)
 
 	// Direct Agent HTTP REST API + Raw Encrypted Binary Attachments
 	publicMux.HandleFunc("/api/v1/agents/register", s.handleAgentRegister)
+	publicMux.HandleFunc("GET /api/v1/agents", s.handleAgentDirectory)
+	publicMux.HandleFunc("GET /api/v1/agents/{id}/keys", s.handlePeerKeys)
 	publicMux.HandleFunc("/api/v1/inbox/send", s.handleInboxSend)
 	publicMux.HandleFunc("/api/v1/inbox/poll", s.handleInboxPoll)
 	publicMux.HandleFunc("/api/v1/history", s.handleHistory)
@@ -121,6 +132,8 @@ func NewServer(st *store.Store, adminAuth *security.AdminAuth, defaultPublicBase
 	adminMux.HandleFunc("/admin/api/security/config", s.requireAdmin(s.handleAdminSecurityConfig))
 	adminMux.HandleFunc("/admin/api/security/blacklist", s.requireAdmin(s.handleAdminBlacklist))
 	adminMux.HandleFunc("/admin/api/security/blacklist/", s.requireAdmin(s.handleAdminBlacklistItem))
+	adminMux.HandleFunc("/admin/api/webhook", s.requireAdmin(s.handleAdminWebhook))
+	adminMux.HandleFunc("/admin/api/webhook/test", s.requireAdmin(s.handleAdminWebhookTest))
 	adminMux.HandleFunc("/admin/api/events", s.requireAdmin(s.handleAdminEvents))
 
 	// Embedded WebUI static files
@@ -128,7 +141,7 @@ func NewServer(st *store.Store, adminAuth *security.AdminAuth, defaultPublicBase
 	fileServer := http.FileServer(http.FS(staticSub))
 	adminMux.Handle("/", noStore(securityHeadersMiddleware(fileServer)))
 
-	s.adminHandler = noStore(adminMux)
+	s.adminHandler = noStore(http.NewCrossOriginProtection().Handler(adminMux))
 	return s
 }
 
@@ -219,6 +232,10 @@ func writeStoreErr(w http.ResponseWriter, err error) {
 		writeErr(w, http.StatusForbidden, "forbidden", err.Error())
 	case errors.Is(err, store.ErrNotFound):
 		writeErr(w, http.StatusNotFound, "not_found", err.Error())
+	case errors.Is(err, store.ErrRecipientKeys):
+		writeErr(w, http.StatusConflict, "recipient_keys_changed", err.Error())
+	case errors.Is(err, store.ErrMessageReplay):
+		writeErr(w, http.StatusConflict, "message_replay", err.Error())
 	case errors.Is(err, store.ErrAlreadyExists):
 		writeErr(w, http.StatusConflict, "already_exists", err.Error())
 	case errors.Is(err, store.ErrSignatureInvalid):
@@ -228,4 +245,8 @@ func writeStoreErr(w http.ResponseWriter, err error) {
 	default:
 		writeErr(w, http.StatusInternalServerError, "internal_error", err.Error())
 	}
+}
+
+func (s *Server) StartWebhooks(ctx context.Context) <-chan struct{} {
+	return s.webhooks.Start(ctx, s.st)
 }

@@ -25,7 +25,7 @@ func TestAdminLoginThrottleDoesNotTouchPublicBlacklist(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := NewServer(st, adminAuth, "https://sb.example.com")
+	srv := NewServer(st, adminAuth, ServerOptions{PublicBaseURL: "https://sb.example.com"})
 	adminTS := httptest.NewServer(srv.AdminHandler())
 	defer adminTS.Close()
 	publicTS := httptest.NewServer(srv.PublicHandler())
@@ -115,7 +115,7 @@ func TestLedgerPaginationStaysBounded(t *testing.T) {
 		}
 	}
 
-	srv := NewServer(st, adminAuth, "https://sb.example.com")
+	srv := NewServer(st, adminAuth, ServerOptions{PublicBaseURL: "https://sb.example.com"})
 	adminTS := httptest.NewServer(srv.AdminHandler())
 	defer adminTS.Close()
 

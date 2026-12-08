@@ -1,11 +1,9 @@
 package store
 
 import (
-	"encoding/json"
+	"database/sql"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -14,6 +12,8 @@ import (
 
 	"github.com/shxxyz/agent-switchboard/internal/model"
 	"github.com/shxxyz/agent-switchboard/internal/pqc"
+	"github.com/shxxyz/agent-switchboard/internal/protocol"
+	"github.com/shxxyz/agent-switchboard/internal/webhook"
 )
 
 const (
@@ -21,12 +21,12 @@ const (
 	stateFileName  = "state.json"
 	logDirName     = "messages"
 	blobsDirName   = "blobs"
-	stateSchema    = 3
+	stateSchema    = 5
 
 	// DefaultMaxConversationBytes is the per-conversation storage ceiling (256 MiB).
 	DefaultMaxConversationBytes = 256 * 1024 * 1024
 	// MaxAttachmentBytes caps a single encrypted binary attachment.
-	MaxAttachmentBytes = 64 * 1024 * 1024
+	MaxAttachmentBytes = protocol.MaxAttachmentBytes
 	// DefaultHistoryLimit is the default page size for history queries.
 	DefaultHistoryLimit = 10
 	// MaxHistoryLimit hard-caps history page size to keep agent context bounded.
@@ -41,6 +41,8 @@ var (
 	ErrIDImmutable       = errors.New("id cannot be changed after registration")
 	ErrForbidden         = errors.New("forbidden")
 	ErrInvalidArgument   = errors.New("invalid argument")
+	ErrRecipientKeys     = errors.New("recipient key set does not match the conversation")
+	ErrMessageReplay     = errors.New("signed envelope was already accepted")
 	ErrSignatureInvalid  = errors.New("signature verification failed")
 
 	// validIDRe enforces the lowercase slug identity format used everywhere.
@@ -51,9 +53,9 @@ var (
 
 func validAttachmentID(id string) bool { return validAttachmentIDRe.MatchString(id) }
 
-// persistedState is the small metadata document. Message bodies are NOT stored here any more:
-// they live in append-only per-conversation logs under data/messages/<conversation_id>.jsonl.
+// persistedState holds the live metadata and decodes snapshots from older releases.
 type persistedState struct {
+	Webhook            webhook.Config                      `json:"webhook"`
 	SchemaVersion      int                                 `json:"schema_version"`
 	NextSeq            int64                               `json:"next_seq"`
 	AdminPasswordHash  string                              `json:"admin_password_hash,omitempty"`
@@ -66,87 +68,28 @@ type persistedState struct {
 	IPBans             map[string]*model.IPBan             `json:"ip_bans"`
 	AuditEvents        []model.AuditEvent                  `json:"audit_events"`
 
-	// LegacyMessages only exists so schema <= 2 files can be migrated in place on first open.
+	// LegacyMessages is populated only while importing schema <= 2 files.
 	LegacyMessages []*model.Message `json:"messages,omitempty"`
 }
 
 // Store is the thread-safe persistence layer.
 type Store struct {
 	mu                   sync.RWMutex
-	dataDir              string
-	logDir               string
+	db                   *sql.DB
+	dirty                recordChanges
+	pendingWebhooks      []webhook.Notification
+	discardWebhooks      bool
 	blobsDir             string
-	statePath            string
 	maxConversationBytes int64
 	state                persistedState
 
 	agentByToken map[string]string // token hash -> id
 	regByToken   map[string]string // token hash -> token_id
-	logs         map[string]*convLog
+	indexes      map[string]*conversationIndex
 	msgLoc       map[string]msgLoc // sender|client_message_id -> location
 
 	onBanChange func()
 	onCfgChange func(model.SecurityConfig)
-}
-
-// Open loads or initialises the store rooted at dataDir.
-func Open(dataDir string) (*Store, error) {
-	for _, d := range []string{dataDir, filepath.Join(dataDir, logDirName), filepath.Join(dataDir, blobsDirName)} {
-		if err := os.MkdirAll(d, 0o700); err != nil {
-			return nil, fmt.Errorf("create %s: %w", d, err)
-		}
-	}
-
-	s := &Store{
-		dataDir:              dataDir,
-		logDir:               filepath.Join(dataDir, logDirName),
-		blobsDir:             filepath.Join(dataDir, blobsDirName),
-		statePath:            filepath.Join(dataDir, stateFileName),
-		maxConversationBytes: DefaultMaxConversationBytes,
-		agentByToken:         make(map[string]string),
-		regByToken:           make(map[string]string),
-		logs:                 make(map[string]*convLog),
-		msgLoc:               make(map[string]msgLoc),
-		state: persistedState{
-			SchemaVersion:      stateSchema,
-			SecurityConfig:     model.DefaultSecurityConfig(),
-			RegistrationTokens: make(map[string]*model.RegistrationToken),
-			Agents:             make(map[string]*model.Agent),
-			Conversations:      make(map[string]*model.Conversation),
-			Attachments:        make(map[string]*model.AttachmentRecord),
-			IPBans:             make(map[string]*model.IPBan),
-			AuditEvents:        []model.AuditEvent{},
-		},
-	}
-
-	raw, err := os.ReadFile(s.statePath)
-	switch {
-	case err == nil:
-		if err := json.Unmarshal(raw, &s.state); err != nil {
-			return nil, fmt.Errorf("parse %s: %w", stateFileName, err)
-		}
-	case !os.IsNotExist(err):
-		return nil, fmt.Errorf("read state: %w", err)
-	}
-
-	s.normaliseLocked()
-
-	if len(s.state.LegacyMessages) > 0 {
-		if err := s.migrateLegacyMessagesLocked(); err != nil {
-			return nil, fmt.Errorf("migrate legacy messages: %w", err)
-		}
-		// Migration wrote the logs; drop the partial in-memory index so the scan below
-		// rebuilds it exactly once (otherwise entries would be counted twice).
-		s.logs = make(map[string]*convLog)
-		s.msgLoc = make(map[string]msgLoc)
-	}
-	if err := s.loadLogsLocked(); err != nil {
-		return nil, fmt.Errorf("load message logs: %w", err)
-	}
-	if err := s.saveLocked(); err != nil {
-		return nil, err
-	}
-	return s, nil
 }
 
 func (s *Store) normaliseLocked() {
@@ -207,38 +150,6 @@ func (s *Store) SetSecurityCallbacks(onBanChange func(), onCfgChange func(model.
 	s.mu.Unlock()
 }
 
-func (s *Store) saveLocked() error {
-	s.state.LegacyMessages = nil
-	data, err := json.Marshal(&s.state)
-	if err != nil {
-		return fmt.Errorf("marshal state: %w", err)
-	}
-	return atomicWriteFile(s.statePath, data)
-}
-
-func atomicWriteFile(path string, data []byte) error {
-	tmp := path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return err
-	}
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return os.Rename(tmp, path)
-}
-
 // SetMaxConversationBytes changes the per-conversation ceiling for existing and future conversations.
 func (s *Store) SetMaxConversationBytes(limit int64) {
 	if limit <= 0 {
@@ -248,6 +159,7 @@ func (s *Store) SetMaxConversationBytes(limit int64) {
 	s.maxConversationBytes = limit
 	for _, c := range s.state.Conversations {
 		c.MaxStorageBytes = limit
+		s.changed("conversation", c.ID, c)
 	}
 	s.mu.Unlock()
 }
@@ -265,6 +177,7 @@ func (s *Store) SetAdminPasswordHash(hash, salt string) error {
 	defer s.mu.Unlock()
 	s.state.AdminPasswordHash = hash
 	s.state.AdminPasswordSalt = salt
+	s.changed("setting", "admin", adminCredentials{hash, salt})
 	return s.saveLocked()
 }
 
@@ -301,6 +214,7 @@ func (s *Store) UpdateSecurityConfig(cfg model.SecurityConfig) error {
 
 	s.mu.Lock()
 	s.state.SecurityConfig = cfg
+	s.changed("setting", "security", cfg)
 	err := s.saveLocked()
 	cb := s.onCfgChange
 	s.mu.Unlock()
@@ -357,6 +271,7 @@ func (s *Store) UpsertIPBan(target, reason, source string, expiresAt *time.Time)
 		s.state.IPBans[ban.ID] = ban
 		result = *ban
 	}
+	s.changed("ban", result.ID, s.state.IPBans[result.ID])
 	s.appendAuditLocked("ip_banned", target, source, reason)
 	err := s.saveLocked()
 	cb := s.onBanChange
@@ -379,6 +294,7 @@ func (s *Store) UpdateIPBan(id, target, reason string, expiresAt *time.Time) (*m
 	}
 	ban.Reason = reason
 	ban.ExpiresAt = expiresAt
+	s.changed("ban", id, ban)
 	res := *ban
 	err := s.saveLocked()
 	cb := s.onBanChange
@@ -398,6 +314,7 @@ func (s *Store) DeleteIPBan(id string) error {
 	}
 	target := ban.Target
 	delete(s.state.IPBans, id)
+	s.changed("ban", id, nil)
 	s.appendAuditLocked("ip_unbanned", target, "admin", "Removed from IP blacklist")
 	err := s.saveLocked()
 	cb := s.onBanChange
@@ -412,6 +329,7 @@ func (s *Store) IncrementBanHit(banID string) {
 	s.mu.Lock()
 	if b, ok := s.state.IPBans[banID]; ok {
 		b.BlockedHits++
+		s.changed("ban", banID, b)
 	}
 	s.mu.Unlock()
 }
@@ -425,16 +343,26 @@ func (s *Store) RecordAudit(evType, clientIP, actor, detail string) {
 }
 
 func (s *Store) appendAuditLocked(evType, clientIP, actor, detail string) {
-	s.state.AuditEvents = append(s.state.AuditEvents, model.AuditEvent{
+	event := model.AuditEvent{
 		ID:        randomID("evt_"),
 		Timestamp: time.Now().UTC(),
 		Type:      evType,
 		ClientIP:  clientIP,
 		Actor:     actor,
 		Detail:    detail,
-	})
+	}
+	s.state.AuditEvents = append(s.state.AuditEvents, event)
+	s.changed("audit", event.ID, event)
 	if n := len(s.state.AuditEvents); n > maxAuditEvents {
-		s.state.AuditEvents = append([]model.AuditEvent(nil), s.state.AuditEvents[n-maxAuditEvents:]...)
+		for _, old := range s.state.AuditEvents[:n-maxAuditEvents] {
+			key := recordKey{"audit", old.ID}
+			if _, queued := s.dirty[key]; queued {
+				delete(s.dirty, key)
+			} else {
+				s.changed("audit", old.ID, nil)
+			}
+		}
+		s.state.AuditEvents = s.state.AuditEvents[n-maxAuditEvents:]
 	}
 }
 
@@ -462,9 +390,7 @@ func HashToken(raw string) string {
 
 // RandomToken returns a prefixed cryptographically random hex token.
 func RandomToken(prefix string, numBytes int) string {
-	b := make([]byte, numBytes)
-	_, _ = randRead(b)
-	return prefix + hexEncode(b)
+	return protocol.RandomToken(prefix, numBytes)
 }
 
 func randomID(prefix string) string { return RandomToken(prefix, 8) }

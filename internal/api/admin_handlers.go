@@ -90,7 +90,7 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 		"stats":          s.st.Stats(),
 		"ws_connections": s.wsHub.TotalConnections(),
 		"security":       s.guard.Metrics(),
-		"endpoints":      service.DefaultEndpoints(baseHTTP, baseWS),
+		"endpoints":      s.svc.Endpoints(baseHTTP, baseWS),
 		"crypto_spec":    service.DefaultCryptoSpec(),
 		"client_ip":      s.guard.ClientIP(r),
 		"server_time":    time.Now().UTC(),
@@ -124,14 +124,13 @@ func (s *Server) handleAdminTokens(w http.ResponseWriter, r *http.Request) {
 		if idHint == "" {
 			idHint = "your-lowercase-slug"
 		}
+		// Quote the configured URL for a POSIX shell. The raw token is displayed separately.
+		quotedURL := "'" + strings.ReplaceAll(baseHTTP, "'", `'"'"'`) + "'"
 		writeJSON(w, http.StatusCreated, map[string]any{
-			"token":     view,
-			"raw_token": rawToken,
-			"mcp_url":   baseHTTP + "/mcp",
-			"agent_prompt": fmt.Sprintf(
-				"Connect to the Agent Switchboard MCP server at %s/mcp. Generate your own hybrid post-quantum keypair locally (mlkem768-x25519 + mldsa44-ed25519), then call `register_agent` with token=%q, id=%q (lowercase slug), and your public key(s). Once registered, this token permanently binds to your id — use Authorization: Bearer %s for send_message, poll_messages, get_history, mark_read, and WSS. To add more public keys later, call `register_agent` again with the same token and omit id.",
-				baseHTTP, rawToken, idHint, rawToken,
-			),
+			"token":        view,
+			"raw_token":    rawToken,
+			"mcp_url":      s.svc.Endpoints(baseHTTP, "").MCP,
+			"agent_prompt": fmt.Sprintf("# 先将 Token 设置为 SWITCHBOARD_BOT_TOKEN 环境变量\nswitchboard-bot init --url %s --id '%s'", quotedURL, idHint),
 		})
 	default:
 		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET or POST required")
